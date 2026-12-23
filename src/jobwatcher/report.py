@@ -1,0 +1,308 @@
+"""Check that a company's board really works, and write run reports."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from .config import Company, Filters
+import time
+from urllib.parse import quote, urlsplit
+
+from .http import FetchError, get_json, request
+from .http import paused_sites
+from .http import stats as http_stats
+from .sources import fetch_jobs
+
+
+@dataclass
+class Verified:
+    name: str
+    jobs: int = 0
+    in_germany: int = 0       # jobs whose location matches the location filter
+    with_location: int = 0    # jobs that state a location at all
+    matching: int = 0         # jobs that pass all filters (student jobs in Europe)
+    link: str = ""            # the job link that was opened
+    link_note: str = ""       # what happened when it was opened
+    problem: str = ""         # empty when everything is fine
+    sample: str = ""          # a matching job title, if any
+    unchecked: str = ""       # why the links were not opened this time (not a problem)
+
+    @property
+    def ok(self) -> bool:
+        return not self.problem
+
+
+def check_link(url: str) -> tuple[bool, str]:
+    """Open a job link. False only when the job is clearly gone or the link is wrong."""
+    try:
+        request(url, timeout=30)
+        return True, "opens"
+    except FetchError as e:
+        text = str(e)
+        if text.startswith(("HTTP 404", "HTTP 410")):
+            return False, text.split(" from ")[0]
+        # 403/429/5xx usually mean the site does not like automated visits, not a missing job.
+        return True, f"could not be opened automatically ({text.split(' from ')[0]})"
+
+
+# Platforms searched only for student words: an empty result can simply mean no student job
+# is open today. For these, 0 results is fine if the board itself is real.
+_SEARCHED_PLATFORMS = ("smartrecruiters", "rss", "phenom", "eightfold", "workday")
+
+
+def _board_answers_without_jobs(company: Company) -> bool:
+    if company.type not in _SEARCHED_PLATFORMS or not company.options.get("search"):
+        return False
+    if company.type == "smartrecruiters":   # an unknown company id also answers, with 0 postings
+        data = get_json(f"https://api.smartrecruiters.com/v1/companies/{quote(company.require('company'))}"
+                        "/postings?limit=1")
+        return int(data.get("totalFound") or 0) > 0
+    return True   # the feed/site answered with a valid, empty result (errors raise before this)
+
+
+def verify_company(company: Company, germany: Filters, open_link: bool = True,
+                   require_germany: bool = True) -> Verified:
+    v = Verified(company.name)
+    try:
+        jobs = fetch_jobs(company)
+    except Exception as e:  # noqa: BLE001 - reported, not raised
+        v.problem = str(e)
+        return v
+    v.jobs = len(jobs)
+    if not jobs:
+        if _board_answers_without_jobs(company):
+            v.link_note = "board works; no matching jobs listed right now"
+        else:
+            v.problem = "found 0 jobs (wrong board name, or the site has moved)"
+        return v
+    if (company.filters.locations, company.filters.outside) != (germany.locations, germany.outside):
+        germany = Filters(locations=company.filters.locations, outside=company.filters.outside)
+    v.with_location = sum(1 for j in jobs if j.location)
+    v.in_germany = sum(1 for j in jobs if j.location and germany.matches(j))
+    matching = [j for j in jobs if company.filters.matches(j)]
+    v.matching = len(matching)
+    if matching:
+        v.sample = matching[0].title
+    if require_germany and germany.locations and v.with_location and not v.in_germany:
+        v.problem = f"none of its {v.jobs} jobs is in Europe (per the location filter)"
+        return v
+    if open_link:
+        # A feed can still list a job that closed minutes ago, so one dead link is not enough.
+        tried = []
+        for job in list(dict.fromkeys(matching + jobs))[:3]:
+            v.link = job.url
+            ok, v.link_note = check_link(job.url)
+            if ok:
+                break
+            tried.append(job.url)
+        else:
+            v.problem = f"job links do not open: {v.link_note} ({', '.join(tried)})"
+            return v
+        # The careers page people open from COMPANIES.md must work too.
+        page = careers_link(company)
+        if page and page not in tried and page != v.link:
+            page_ok, page_note = check_link(page)
+            if not page_ok:
+                v.problem = f"careers page does not open: {page_note} ({page})"
+    return v
+
+
+def quick_verify(company: Company, saved: list, problems: dict[str, str],
+                 deadline: float | None = None) -> Verified:
+    """Light daily health check: use the jobs the last check saved (`saved`: rows from
+    Store.recent) instead of downloading them again. Opens the newest saved job link and the
+    careers page (at most 2-4 requests). Past `deadline` (time.monotonic()), nothing is opened:
+    the company is marked as not checked, so the health check always ends in time."""
+    v = Verified(company.name)
+    if company.name in problems:
+        v.problem = problems[company.name]
+        return v
+    v.jobs = len(saved)
+    if company.type == "workday":
+        # All Workday sites share one strict rate limit; the round itself proves the board works.
+        v.unchecked = "Workday: links not opened (shared rate limit); the last check worked"
+        return v
+    if deadline is not None and time.monotonic() > deadline:
+        v.unchecked = "not reached before the time limit; the last check worked"
+        return v
+    if saved:
+        tried = []
+        for _, _, job in saved:
+            ok, v.link_note = check_link(job.url)
+            v.link = job.url
+            if ok:
+                break
+            tried.append(job.url)
+        else:
+            v.problem = f"job links do not open: {v.link_note} ({', '.join(tried)})"
+            return v
+    page = careers_link(company)
+    # A job link that opened on the careers page's own site (e.g. a Greenhouse board) shows the
+    # board works: skip the second request, which matters on sites many companies share.
+    if page and page != v.link and not (v.link_note == "opens" and _host(page) == _host(v.link)):
+        page_ok, page_note = check_link(page)
+        if not page_ok:
+            v.problem = f"careers page does not open: {page_note} ({page})"
+    return v
+
+
+def _host(url: str) -> str:
+    return urlsplit(url).netloc.lower()
+
+
+def run_summary(result, companies: int, interval_note: str = "") -> str:
+    """Markdown report of one check round (shown on the GitHub Actions run page)."""
+    when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    new = sum(len(v) for v in result.alerted.values())
+    lines = [
+        f"## jobwatcher check, {when}",
+        "",
+        f"- Companies: {companies}, of which {len(result.failed)} failed and {len(result.skipped)} are resting after errors",
+        f"- New full-time IT jobs: **{new}**",
+    ]
+    if interval_note:
+        lines.append(f"- {interval_note}")
+    groups = getattr(result, "groups", None)
+    if groups:
+        lines.append(f"- Groups: {groups.get('active', 0)} active (listed a matching job), "
+                     f"{groups.get('trial', 0)} on trial (first 14 days), "
+                     f"{groups.get('quiet', 0)} quiet (none yet, checked once a day), "
+                     f"{groups.get('retired', 0)} retired (none in 60 days, not checked)")
+    if result.baselined:
+        lines.append(f"- First check (no alerts) for: {', '.join(sorted(result.baselined))}")
+    if result.alerted:
+        lines += ["", "### New jobs", "", "| Company | Job |", "|---|---|"]
+        for company, jobs in sorted(result.alerted.items()):
+            for j in jobs:
+                title = j.title.replace("|", "/")
+                loc = f" ({j.location.replace('|', '/')})" if j.location else ""
+                lines.append(f"| {company} | [{title}]({j.url}){loc} |")
+    if getattr(result, "reposts", None):
+        lines += ["", "### Reposted jobs, not alerted (first copy up 30+ days ago, likely ghost jobs)", "",
+                  "| Company | Job | First up |", "|---|---|---|"]
+        for company, items in sorted(result.reposts.items()):
+            for j, age in items:
+                lines.append(f"| {company} | [{j.title.replace('|', '/')}]({j.url}) | {age} days ago |")
+    if getattr(result, "off_hours", None):
+        lines += ["", "### Dated at night or on a weekend, not alerted (owner's choice; theses are exempt)", "",
+                  "| Company | Job | Dated (German time) |", "|---|---|---|"]
+        for company, items in sorted(result.off_hours.items()):
+            for j, when in items:
+                lines.append(f"| {company} | [{j.title.replace('|', '/')}]({j.url}) | {when} |")
+    if getattr(result, "duplicates", None):
+        lines += ["", "### Same job listed twice (two sites, or posted again), alerted once", "",
+                  "| Company | Job | Already listed by |", "|---|---|---|"]
+        for company, items in sorted(result.duplicates.items()):
+            for j, first in items:
+                lines.append(f"| {company} | [{j.title.replace('|', '/')}]({j.url}) | {first} |")
+    if result.failed:
+        lines += ["", "### Sites that failed", "", "| Company | Error |", "|---|---|"]
+        for company, err in sorted(result.failed.items()):
+            lines.append(f"| {company} | {err.replace('|', '/')} |")
+    if result.skipped:
+        lines += ["", f"Resting this round: {', '.join(sorted(result.skipped))}"]
+    if getattr(result, "retired", None):
+        lines += ["", f"Retired, not checked (no matching job in 60 days; `jobwatcher prune` removes them): "
+                      f"{', '.join(result.retired)}"]
+    if getattr(result, "deferred", None):
+        lines += ["", f"Waiting for the next round (each site gets at most 9 minutes per round, and no new check starts after 10½ minutes): {len(result.deferred)} companies"]
+    if getattr(result, "not_due", None):
+        lines += ["", f"Checked less often (heavy sites), not due this round: {len(result.not_due)} companies"]
+    requests, refusals = http_stats()
+    if requests:
+        busiest = sorted(requests.items(), key=lambda kv: -kv[1])[:8]
+        lines += ["", f"### Load: {sum(requests.values())} requests to {len(requests)} sites",
+                  "", "Busiest sites: " + ", ".join(f"{site} {n}" for site, n in busiest)]
+        if refusals:
+            lines.append("**Refused (site said slow down / no):** " + ", ".join(
+                f"{site} " + "/".join(f"{n}x HTTP {code}" for code, n in codes.items())
+                for site, codes in sorted(refusals.items())))
+        else:
+            lines.append("No site refused a request (no HTTP 403 or 429).")
+        if paused_sites():
+            lines.append("**Left alone for the rest of this run (asked for a long pause):** "
+                         + ", ".join(paused_sites()))
+    return "\n".join(lines) + "\n"
+
+
+def careers_link(company: Company) -> str:
+    """A page a person can open in a browser to see this company's jobs."""
+    o = company.options
+    t = company.type
+    if o.get("careers_url"):   # set when the platform's own board page is hidden or moved
+        return str(o["careers_url"])
+    if t == "greenhouse":
+        return f"https://job-boards.greenhouse.io/{o['board']}"
+    if t == "lever":
+        return f"https://jobs.{'eu.' if str(o.get('region', '')).lower() == 'eu' else ''}lever.co/{o['site']}"
+    if t == "ashby":
+        return f"https://jobs.ashbyhq.com/{o['board']}"
+    if t == "personio":
+        return f"https://{o['account']}.{o.get('domain') or 'jobs.personio.de'}"
+    if t == "recruitee":
+        return f"https://{o['account']}.recruitee.com"
+    if t == "workable":
+        return f"https://apply.workable.com/{o['account']}"
+    if t == "smartrecruiters":
+        return f"https://jobs.smartrecruiters.com/{o['company']}"
+    if t == "eightfold":
+        return f"{str(o['url']).rstrip('/')}/careers"
+    if t == "join":
+        return f"https://join.com/companies/{o['company']}"
+    if t == "arbeitnow":
+        return "https://www.arbeitnow.com/?search=werkstudent"
+    if t == "arbeitsagentur":
+        return "https://www.arbeitsagentur.de/jobsuche/suche?angebotsart=1&was=Werkstudent%20Informatik"
+    if t == "phenom":
+        return f"{str(o['url']).rstrip('/')}/search-results?keywords=Werkstudent"
+    if t == "eures":
+        return "https://europa.eu/eures/portal/jv-se/search?lang=en&keywordsEverywhere=internship"
+    url = str(o.get("url", ""))
+    if t == "beesite":   # the search address is an API; the jobs themselves open on the career site
+        return "https://" + re.sub(r"^https?://", "", url).split("/")[0]
+    if t == "softgarden" and ".softgarden.io" in url:
+        return f"{url.rstrip('/')}/de/vacancies"
+    if t == "rss" and "/services/rss/" in url:   # the feed's own search page
+        return url.split("/services/rss/")[0] + "/search/?q=Werkstudent"
+    return url.replace("{search}", "Werkstudent")
+
+
+def companies_markdown(companies: list[Company], verified: dict[str, Verified] | None = None) -> str:
+    """COMPANIES.md: every watched company with a link to its careers page."""
+    when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        "# Companies watched by jobwatcher",
+        "",
+        f"Generated from `config.toml` on {when} by `jobwatcher companies-md`. Do not edit by hand:",
+        "change `config.toml` (or run `jobwatcher add` / `add-many` / `remove`) and generate it again.",
+        "Career sites that are not watched automatically are listed in [CAREER-SITES.md](CAREER-SITES.md).",
+        "",
+    ]
+    if verified:
+        ok = sum(1 for v in verified.values() if v.ok)
+        students = sum(v.matching for v in verified.values())
+        counted = students or any(v.matching for v in verified.values())
+        summary = f"**{ok} of {len(verified)} companies OK"
+        summary += f"; {students} matching jobs open at check time.**" if counted else \
+            " (links checked; job counts are in the run reports).**"
+        lines += [summary, "",
+                  "| Company | Platform | Careers page | Jobs listed | In Europe | Matching now | Check |",
+                  "|---|---|---|---:|---:|---:|---|"]
+    else:
+        lines += ["| Company | Platform | Careers page | Paused |", "|---|---|---|---|"]
+    for c in sorted(companies, key=lambda c: c.name.lower()):
+        link = careers_link(c)
+        page = f"[{link.split('://', 1)[-1][:60]}]({link})" if link else ""
+        if verified:
+            v = verified.get(c.name)
+            if v is None:
+                lines.append(f"| {c.name} | {c.type} | {page} |  |  |  | paused |")
+                continue
+            check = ("PROBLEM: " + v.problem.replace("|", "/")[:120] if not v.ok
+                     else f"OK ({v.unchecked})" if v.unchecked else "OK")
+            lines.append(f"| {c.name} | {c.type} | {page} | {v.jobs} | {v.in_germany} | {v.matching} | {check} |")
+        else:
+            lines.append(f"| {c.name} | {c.type} | {page} | {'yes' if not c.enabled else ''} |")
+    return "\n".join(lines) + "\n"

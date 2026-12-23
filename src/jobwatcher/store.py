@@ -1,0 +1,228 @@
+"""Remember which jobs have already been seen, in a local SQLite file."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .config import fold
+from .models import Job
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    company     TEXT NOT NULL,
+    job_id      TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    location    TEXT NOT NULL DEFAULT '',
+    posted      TEXT NOT NULL DEFAULT '',
+    first_seen  TEXT NOT NULL,
+    PRIMARY KEY (company, job_id)
+);
+CREATE INDEX IF NOT EXISTS jobs_by_id ON jobs (job_id);
+CREATE TABLE IF NOT EXISTS companies (
+    name          TEXT PRIMARY KEY,
+    baselined_at  TEXT NOT NULL,
+    fingerprint   TEXT
+);
+CREATE TABLE IF NOT EXISTS checked (
+    name  TEXT PRIMARY KEY,
+    at    REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS useful (
+    name        TEXT PRIMARY KEY,
+    last_match  TEXT NOT NULL      -- last time this company listed a job that passed its filters
+);
+CREATE TABLE IF NOT EXISTS backoff (
+    name      TEXT PRIMARY KEY,
+    failures  INTEGER NOT NULL,
+    wait      INTEGER NOT NULL
+);
+"""
+
+
+def name_key(name: str) -> str:
+    """An employer's name without legal form, country or group words, for comparing names:
+    "Telefónica Germany GmbH & Co. OHG" and "Telefonica Germany" both become "telefonica"."""
+    text = re.sub(r"\b(gmbh|ag|se|kgaa|kg|co|ohg|ug|mbh|ggmbh|e ?v|inc|ltd|llc|plc|bv|nv|sa|sas|srl|spa|ab|as|oy"
+                  r"|holding|deutschland|germany|group|gruppe|international|haftungsbeschrankt)\b", " ",
+                  re.sub(r"[^a-z0-9]+", " ", fold(name)))
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def same_job_key(text: str) -> str:
+    """Title or place reduced for comparing postings: accents, case, punctuation and a
+    "Copy of" prefix (left by some job systems when a job is posted again) don't count."""
+    text = re.sub(r"\W+", " ", fold(text)).strip()
+    text = re.sub(r"^(copy of|kopie von) ", "", text)
+    # The same job in two languages, or with other gender tags, is the same job (SAP posted
+    # "Werkstudent (f/m/d) - X" and "Working Student (f/m/d) - X" 11 minutes apart, 2026-12-16).
+    text = re.sub(r"\b[mwfdx] [mwfdx]( [mwfdx])?( [mwfdx])?\b|\b(all genders?|alle geschlechter)\b", " ", text)
+    for words, same in ((r"werkstudent(in|innen|en)?|working students?|student assistant", "werkstudent"),
+                        (r"praktikum|praktikant(in)?|pflichtpraktikum|internship|intern|stage|stagiaire|tirocinio", "intern"),
+                        (r"abschlussarbeit|masterarbeit|bachelorarbeit|(master |bachelor )?thesis", "thesis")):
+        text = re.sub(rf"\b({words})\b", same, text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.executescript(_SCHEMA)
+        # Databases from older versions lack the settings fingerprint; add it (NULL = unknown settings).
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(companies)")}
+        if "fingerprint" not in columns:
+            with self.db:
+                self.db.execute("ALTER TABLE companies ADD COLUMN fingerprint TEXT")
+
+    def close(self) -> None:
+        self.db.close()
+
+    def is_baselined(self, company: str, fingerprint: str | None = None) -> bool:
+        """True if this company was checked before with the same settings (fingerprint)."""
+        row = self.db.execute("SELECT fingerprint FROM companies WHERE name = ?", (company,)).fetchone()
+        if row is None:
+            return False
+        return fingerprint is None or row[0] == fingerprint
+
+    def mark_baselined(self, company: str, fingerprint: str | None = None) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT INTO companies (name, baselined_at, fingerprint) VALUES (?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET baselined_at = excluded.baselined_at, "
+                "fingerprint = excluded.fingerprint",
+                (company, _now(), fingerprint),
+            )
+
+    def record(self, company: str, jobs: list[Job]) -> list[Job]:
+        """Save jobs and return the ones not seen before."""
+        new: list[Job] = []
+        now = _now()
+        with self.db:
+            for job in jobs:
+                cur = self.db.execute(
+                    "INSERT OR IGNORE INTO jobs (company, job_id, title, url, location, posted, first_seen) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (company, job.id, job.title, job.url, job.location, job.posted, now),
+                )
+                if cur.rowcount:
+                    new.append(job)
+        return new
+
+    def seen_elsewhere(self, company: str, job: Job) -> str | None:
+        """Another watched company that already listed this very job (same id and title), if any.
+        Two entries can read the same board (SAP's own site and its SmartRecruiters board), and group
+        sites share jobs (Meyer Werft, Hörmann); the job should alert only once."""
+        if len(job.id) < 6:   # short ids ("12") are only unique within one board
+            return None
+        title = same_job_key(job.title)
+        for other, t in self.db.execute(
+            "SELECT company, title FROM jobs WHERE job_id = ? AND company != ?", (job.id, company)
+        ):
+            if same_job_key(t) == title:
+                return other
+        return None
+
+    def listed_by_employer(self, company: str, job: Job, days: int = 60) -> str | None:
+        """A watched company whose own site listed this job (same title) in the last `days`, when a
+        job board names it as the employer. The Agency gives every job its own id, so its copy of a
+        Telefónica or BMW job alerted again (owner's report, 2026-12-17)."""
+        employer = name_key(job.employer)
+        title = same_job_key(job.title)
+        words = sorted((w for w in re.findall(r"[a-z0-9]{4,}", title)), key=len, reverse=True)
+        # Without an employer (hochschul-job.de's feed names none), only a long, specific title
+        # counts: "Masterarbeit – Modellierung und Optimierung zukünftiger Strommärkte…" is one job
+        # wherever it appears, "Werkstudent Data Analytics" isn't.
+        anyone = len(employer) < 3 and len(title) >= 40
+        if (len(employer) < 3 and not anyone) or not words:
+            return None
+        since = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - days * 86400, timezone.utc).isoformat()
+        for other, t in self.db.execute(
+            "SELECT company, title FROM jobs WHERE company != ? AND first_seen >= ? AND title LIKE ?",
+            (company, since, f"%{words[0]}%"),
+        ):
+            own = name_key(other)
+            if (anyone or (len(own) >= 3 and (own in employer or employer in own))) and same_job_key(t) == title:
+                return other
+        return None
+
+    def earlier_copies(self, company: str, job: Job, skip_ids: set[str]) -> list[tuple[str, str]]:
+        """Earlier jobs of this company with the same title (and place, when both name one),
+        as (posted, first_seen). A job posted again under a new id shows up here."""
+        title, place = same_job_key(job.title), same_job_key(job.location)
+        found = []
+        for jid, t, loc, posted, seen in self.db.execute(
+            "SELECT job_id, title, location, posted, first_seen FROM jobs WHERE company = ?", (company,)
+        ):
+            if jid in skip_ids or same_job_key(t) != title:
+                continue
+            other = same_job_key(loc)
+            if place and other and other != place:
+                continue
+            found.append((posted, seen))
+        return found
+
+    def recent(self, limit: int = 30, company: str | None = None) -> list[tuple[str, str, Job]]:
+        """Most recently discovered jobs, as (first_seen, company, job)."""
+        sql = "SELECT first_seen, company, job_id, title, url, location, posted FROM jobs"
+        params: list[object] = []
+        if company:
+            sql += " WHERE company = ? COLLATE NOCASE"
+            params.append(company)
+        sql += " ORDER BY first_seen DESC, rowid DESC LIMIT ?"
+        params.append(limit)
+        return [
+            (seen, comp, Job(id=jid, title=t, url=u, location=loc, posted=p))
+            for seen, comp, jid, t, u, loc, p in self.db.execute(sql, params)
+        ]
+
+    def load_backoff(self) -> tuple[dict[str, int], dict[str, int]]:
+        rows = self.db.execute("SELECT name, failures, wait FROM backoff").fetchall()
+        return {n: f for n, f, _ in rows}, {n: w for n, _, w in rows}
+
+    def save_backoff(self, name: str, failures: int, wait: int) -> None:
+        with self.db:
+            if failures or wait:
+                self.db.execute("INSERT OR REPLACE INTO backoff (name, failures, wait) VALUES (?, ?, ?)",
+                                (name, failures, wait))
+            else:
+                self.db.execute("DELETE FROM backoff WHERE name = ?", (name,))
+
+    def last_checked(self) -> dict[str, float]:
+        return dict(self.db.execute("SELECT name, at FROM checked"))
+
+    def mark_checked(self, name: str, at: float) -> None:
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO checked (name, at) VALUES (?, ?)", (name, at))
+
+    def watched_since(self) -> dict[str, str]:
+        """When each company was first checked with its current settings (ISO time)."""
+        return dict(self.db.execute("SELECT name, baselined_at FROM companies"))
+
+    def last_matches(self) -> dict[str, str]:
+        """When each company last listed a job that passed its filters (ISO time)."""
+        return dict(self.db.execute("SELECT name, last_match FROM useful"))
+
+    def mark_useful(self, name: str, at: str | None = None) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO useful (name, last_match) VALUES (?, ?) ON CONFLICT(name) "
+                            "DO UPDATE SET last_match = max(last_match, excluded.last_match)",
+                            (name, at or _now()))
+
+    def saved_jobs(self) -> dict[str, list[tuple[str, Job]]]:
+        """Every saved job by company, as (first_seen, job)."""
+        out: dict[str, list[tuple[str, Job]]] = {}
+        for comp, jid, t, u, loc, p, seen in self.db.execute(
+                "SELECT company, job_id, title, url, location, posted, first_seen FROM jobs"):
+            out.setdefault(comp, []).append((seen, Job(id=jid, title=t, url=u, location=loc, posted=p)))
+        return out
+
+    def counts(self) -> dict[str, int]:
+        return dict(self.db.execute("SELECT company, COUNT(*) FROM jobs GROUP BY company"))

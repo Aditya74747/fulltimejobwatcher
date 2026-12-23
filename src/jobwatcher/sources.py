@@ -1,0 +1,1407 @@
+"""Read the current job list for a company, one reader per hiring platform.
+
+Most career pages are hosted by an applicant-tracking system (ATS) that also
+publishes the same jobs as JSON. Reading that JSON is faster and far more
+reliable than scraping the page, and shows a posting as soon as it goes live.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html as html_lib
+import json
+import re
+from dataclasses import replace
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from urllib.parse import quote, unquote, urlencode, urljoin, urlparse
+from xml.etree import ElementTree
+
+from .config import Company, ConfigError, fold
+from .http import FetchError, get_json, get_text, post_json, request
+from .models import Job
+
+MAX_PAGES = 50  # safety cap on pagination
+
+
+def fetch_jobs(company: Company) -> list[Job]:
+    reader = READERS[company.type]
+    jobs = reader(company)
+    # De-duplicate by id, keeping the first.
+    unique: dict[str, Job] = {}
+    for job in jobs:
+        unique.setdefault(job.id, job)
+    return list(unique.values())
+
+
+def _join(*parts: object) -> str:
+    return ", ".join(str(p).strip() for p in parts if p and str(p).strip())
+
+
+# --- Greenhouse -----------------------------------------------------------
+
+def greenhouse(c: Company) -> list[Job]:
+    board = c.require("board")
+    data = get_json(f"https://boards-api.greenhouse.io/v1/boards/{quote(board)}/jobs")
+    return [
+        Job(
+            id=str(j["id"]),
+            title=(j.get("title") or "").strip(),
+            url=j.get("absolute_url") or "",
+            location=((j.get("location") or {}).get("name") or "").strip(),
+            posted=j.get("first_published") or j.get("updated_at") or "",
+        )
+        for j in data.get("jobs", [])
+    ]
+
+
+# --- Lever ----------------------------------------------------------------
+
+def lever(c: Company) -> list[Job]:
+    site = c.require("site")
+    host = "api.eu.lever.co" if str(c.options.get("region", "")).lower() == "eu" else "api.lever.co"
+    data = get_json(f"https://{host}/v0/postings/{quote(site)}?mode=json")
+    jobs = []
+    for j in data:
+        cats = j.get("categories") or {}
+        created = j.get("createdAt")
+        posted = (
+            datetime.fromtimestamp(created / 1000, tz=timezone.utc).isoformat()
+            if isinstance(created, (int, float)) else ""
+        )
+        jobs.append(Job(
+            id=str(j["id"]),
+            title=(j.get("text") or "").strip(),
+            url=j.get("hostedUrl") or "",
+            location=cats.get("location") or "",
+            posted=posted,
+        ))
+    return jobs
+
+
+# --- Ashby ----------------------------------------------------------------
+
+def ashby(c: Company) -> list[Job]:
+    board = c.require("board")
+    data = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{quote(board)}")
+    jobs = []
+    for j in data.get("jobs", []):
+        if j.get("isListed") is False:
+            continue
+        loc = j.get("location") or ""
+        if j.get("isRemote") and "remote" not in loc.lower():
+            loc = _join(loc, "Remote")
+        jobs.append(Job(
+            id=str(j.get("id") or j.get("jobUrl")),
+            title=(j.get("title") or "").strip(),
+            url=j.get("jobUrl") or j.get("applyUrl") or "",
+            location=loc,
+            posted=j.get("publishedAt") or "",
+        ))
+    return jobs
+
+
+# --- SmartRecruiters ------------------------------------------------------
+
+def _as_list(value: object) -> list[str]:
+    """A setting that may be one value or a list; [""] when unset (meaning: no restriction)."""
+    if not value:
+        return [""]
+    return [str(value)] if isinstance(value, str) else [str(v) for v in value]
+
+
+def _search_terms(c: Company) -> list[str]:
+    """Search words to send to the platform; [""] means fetch everything."""
+    s = c.options.get("search")
+    if not s:
+        return [""]
+    return [s] if isinstance(s, str) else [str(t) for t in s]
+
+
+SMARTRECRUITERS_PAGES = 3   # newest 300 postings per board: about 3 days of Bosch, more for others
+
+
+def smartrecruiters(c: Company) -> list[Job]:
+    company_id = c.require("company")
+    # SmartRecruiters lists postings newest first, so the newest pages are enough to catch every new
+    # job each round: Bosch (5,000+ jobs, ~100 new a day) took 51 requests per round to download whole.
+    max_pages = int(c.options.get("max_pages") or SMARTRECRUITERS_PAGES)
+    jobs: list[Job] = []
+    for country, term in [(co.lower(), t) for co in _as_list(c.options.get("country"))
+                          for t in _search_terms(c)]:
+        offset, limit = 0, 100
+        for _ in range(max_pages):
+            params = {"limit": limit, "offset": offset}
+            if term:
+                params["q"] = term
+            if country:
+                params["country"] = country
+            data = get_json(f"https://api.smartrecruiters.com/v1/companies/{quote(company_id)}/postings?"
+                            + urlencode(params))
+            page = data.get("content", [])
+            for j in page:
+                loc = j.get("location") or {}
+                location = loc.get("fullLocation") or _join(loc.get("city"), loc.get("region"), loc.get("country"))
+                if loc.get("remote") and "remote" not in location.lower():
+                    location = _join(location, "Remote")
+                jobs.append(Job(
+                    id=str(j["id"]),
+                    title=(j.get("name") or "").strip(),
+                    url=f"https://jobs.smartrecruiters.com/{quote(company_id)}/{j['id']}",
+                    location=location,
+                    posted=j.get("releasedDate") or "",
+                ))
+            offset += limit
+            if not page or offset >= int(data.get("totalFound", 0)):
+                break
+    return jobs
+
+
+# --- Personio (common at German startups and mid-sized companies) ------------
+
+def personio(c: Company) -> list[Job]:
+    account = c.require("account")
+    domain = str(c.options.get("domain") or "jobs.personio.de")
+    base = f"https://{quote(account)}.{domain}"
+    try:
+        root = ElementTree.fromstring(request(f"{base}/xml?language=en"))
+    except ElementTree.ParseError as e:
+        raise FetchError(f"{base}/xml did not return a job list") from e
+    jobs = []
+    def text(pos: ElementTree.Element, tag: str) -> str:
+        el = pos.find(tag)
+        return (el.text or "").strip() if el is not None and el.text else ""
+
+    for pos in root.iter("position"):
+        job_id = text(pos, "id")
+        if not job_id:
+            continue
+        offices = [text(pos, "office")] + [
+            (o.text or "").strip() for o in pos.findall("additionalOffices/office") if o.text
+        ]
+        jobs.append(Job(
+            id=job_id,
+            title=text(pos, "name"),
+            url=f"{base}/job/{job_id}",
+            location=_join(*dict.fromkeys(o for o in offices if o)),
+            posted=text(pos, "createdAt"),
+        ))
+    return jobs
+
+
+# --- Recruitee --------------------------------------------------------------
+
+def recruitee(c: Company) -> list[Job]:
+    account = c.require("account")
+    data = get_json(f"https://{quote(account)}.recruitee.com/api/offers/")
+    jobs = []
+    for j in data.get("offers", []):
+        if j.get("status") not in (None, "published"):
+            continue
+        location = j.get("location") or _join(j.get("city"), j.get("country"))
+        if j.get("remote") and "remote" not in location.lower():
+            location = _join(location, "Remote")
+        jobs.append(Job(
+            id=str(j["id"]),
+            title=(j.get("title") or "").strip(),
+            url=j.get("careers_url") or f"https://{account}.recruitee.com/o/{j.get('slug', '')}",
+            location=location,
+            posted=j.get("published_at") or "",
+        ))
+    return jobs
+
+
+# --- Workable -------------------------------------------------------------
+
+def workable(c: Company) -> list[Job]:
+    account = c.require("account")
+    url = f"https://apply.workable.com/api/v3/accounts/{quote(account)}/jobs"
+    payload: dict = {"query": "", "location": [], "department": [], "worktype": [], "remote": []}
+    jobs: list[Job] = []
+    for _ in range(MAX_PAGES):
+        data = post_json(url, payload)
+        for j in data.get("results", []):
+            loc = j.get("location") or {}
+            location = _join(loc.get("city"), loc.get("region"), loc.get("country"))
+            if j.get("remote") and "remote" not in location.lower():
+                location = _join(location, "Remote")
+            jobs.append(Job(
+                id=str(j["shortcode"]),
+                title=(j.get("title") or "").strip(),
+                url=f"https://apply.workable.com/{quote(account)}/j/{j['shortcode']}/",
+                location=location,
+                posted=j.get("published") or "",
+            ))
+        token = data.get("nextPage")
+        if not token:
+            break
+        payload = {**payload, "token": token}
+    return jobs
+
+
+# --- Workday --------------------------------------------------------------
+
+_LOCALE = re.compile(r"^[a-z]{2}-[a-z]{2}$", re.IGNORECASE)   # en-US, de-DE, also en-en
+
+
+def workday_endpoint(careers_url: str) -> tuple[str, str, str]:
+    """Return (host, site, api_url) for a *.myworkdayjobs.com careers URL."""
+    parsed = urlparse(careers_url)
+    host = parsed.netloc
+    if not host.endswith(".myworkdayjobs.com"):
+        raise ConfigError(f"{careers_url} is not a myworkdayjobs.com address")
+    tenant = host.split(".")[0]
+    segments = [s for s in parsed.path.split("/") if s and not _LOCALE.match(s)]
+    if not segments:
+        raise ConfigError(
+            f"{careers_url} has no site name; use the full careers URL, "
+            "for example https://company.wd5.myworkdayjobs.com/External"
+        )
+    site = segments[0]
+    return host, site, f"https://{host}/wday/cxs/{tenant}/{site}/jobs"
+
+
+def _slug_words(slug: str) -> str:
+    """'Working-Student--Data-Science--m-f-d-' -> 'Working Student Data Science m f d'."""
+    return re.sub(r"\s+", " ", unquote(slug).replace("-", " ")).strip()
+
+
+def workday(c: Company) -> list[Job]:
+    """A Workday career site, read from the sitemap its robots.txt names (`/<site>/siteMap.xml`).
+    Workday's job API (/wday/cxs/...) has refused automated readers since November 2026; the sitemap
+    keeps answering. It lists the newest 100 postings (a small site: all of them), each as
+    /<site>/job/<place>/<title>_<id>, so one request per check is enough. Title and place come from
+    the link; a new job that passes the filters gets its own page opened once for the exact title,
+    place and date (watcher.PAGE_DETAIL_TYPES). The id (/job/...) is the same as the job API's."""
+    host, site, _ = workday_endpoint(c.require("url"))
+    try:
+        text = get_text(f"https://{host}/{site}/siteMap.xml")
+    except FetchError as e:
+        if "HTTP 404" not in str(e):
+            raise
+        text = ""
+    if "<urlset" not in text:
+        # The configured address names no site (".../en-en") or an old one: the host's robots.txt
+        # lists the sitemap of every career site it has; use it when there is just one.
+        robots = get_text(f"https://{host}/robots.txt")
+        sites = re.findall(rf"(?im)^sitemap:\s*https://{re.escape(host)}/([^/\s]+)/siteMap\.xml", robots)
+        if len(set(sites)) != 1:
+            raise FetchError(f"No sitemap at https://{host}/{site}/siteMap.xml (robots.txt lists {sorted(set(sites)) or 'none'})")
+        site = sites[0]
+        text = get_text(f"https://{host}/{site}/siteMap.xml")
+    jobs: list[Job] = []
+    prefix = f"https://{host}/{site}"
+    for loc in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", text):
+        loc = html_lib.unescape(loc)
+        if not loc.startswith(prefix + "/job/"):
+            continue
+        path = loc[len(prefix):]
+        parts = path.split("/")   # ["", "job", place, title_id]
+        if len(parts) < 4:
+            continue
+        title = _slug_words(parts[-1].rsplit("_", 1)[0])
+        title = re.sub(r"^XMLNAME\s*", "", title)   # a stray prefix some sites put in their slugs
+        place = _slug_words(parts[2]) if len(parts) == 4 else ""
+        if re.fullmatch(r"(?i)(\d+ )?(multiple )?locations?|xmlname.*", place):
+            place = ""   # unknown here; the job's page names it
+        jobs.append(Job(id=path, title=title, url=loc, location=place))
+    return jobs
+
+
+def page_posting(url: str) -> dict:
+    """The schema.org JobPosting on a job's own page: {"title", "location", "posted"} (empty if none)."""
+    page = get_text(url, headers=_HTML)
+    for block in re.findall(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', page, re.S | re.I):
+        try:
+            data = json.loads(block.strip(), strict=False)
+        except ValueError:
+            continue
+        for item in data if isinstance(data, list) else data.get("@graph", [data]) if isinstance(data, dict) else []:
+            if _is_posting(item):
+                return {"title": html_lib.unescape(str(item.get("title") or "")).strip(),
+                        "location": posting_location(item),
+                        "posted": str(item.get("datePosted") or "")}
+    return {}
+
+
+# --- Eightfold (Infineon, Deutsche Telekom, Vodafone, ...) ------------------
+
+def eightfold(c: Company) -> list[Job]:
+    base = c.require("url").rstrip("/")
+    domain = c.require("domain")
+    # Results come newest first (sort_by=timestamp), so a few pages per search catch every new job.
+    max_pages = int(c.options.get("max_pages") or 2)
+    jobs: list[Job] = []
+    # Eightfold searches one place at a time ("Europe" finds nothing), so location may be a list of countries.
+    for location, term in [(loc, t) for loc in _as_list(c.options.get("location")) for t in _search_terms(c)]:
+        start = 0
+        for _ in range(max_pages):
+            params = {"domain": domain, "query": term, "start": start, "sort_by": "timestamp"}
+            if location:
+                params["location"] = location
+            data = get_json(f"{base}/api/pcsx/search?" + urlencode(params)).get("data") or {}
+            page = data.get("positions") or []
+            for j in page:
+                locs = j.get("standardizedLocations") or j.get("locations") or []
+                posted = j.get("postedTs")
+                jobs.append(Job(
+                    id=str(j["id"]),
+                    title=(j.get("name") or "").strip(),
+                    url=base + (j.get("positionUrl") or f"/careers/job/{j['id']}"),
+                    location="; ".join(locs[:3]) + (f" (+{len(locs) - 3} more)" if len(locs) > 3 else ""),
+                    posted=datetime.fromtimestamp(posted, tz=timezone.utc).isoformat()
+                    if isinstance(posted, (int, float)) else "",
+                ))
+            start += len(page)
+            if not page or start >= int(data.get("count") or 0):
+                break
+    return jobs
+
+
+# --- Phenom (DHL, Merck, Siemens Healthineers, PwC, ...) --------------------
+
+def phenom_jobs(page_html: str) -> tuple[list[dict], int]:
+    """The search results Phenom embeds in its search page, and the total number of hits."""
+    i = page_html.find('"eagerLoadRefineSearch"')
+    if i < 0:
+        raise FetchError("page has no Phenom search results (has the site moved?)")
+    obj, _ = json.JSONDecoder().raw_decode(page_html, page_html.index("{", i))
+    return (obj.get("data") or {}).get("jobs") or [], int(obj.get("totalHits") or 0)
+
+
+def phenom(c: Company) -> list[Job]:
+    site = c.require("url").rstrip("/")  # e.g. https://careers.dhl.com/global/en
+    jobs: list[Job] = []
+    for term in _search_terms(c):
+        offset = 0
+        for _ in range(10):
+            params = {"keywords": term}
+            if offset:
+                params.update({"from": offset, "s": 1})
+            found, total = phenom_jobs(get_text(f"{site}/search-results?" + urlencode(params)))
+            for j in found:
+                job_id = str(j.get("jobId") or j.get("reqId") or "")
+                if not job_id:
+                    continue
+                jobs.append(Job(
+                    id=job_id,
+                    title=(j.get("title") or "").strip(),
+                    url=f"{site}/job/{quote(job_id)}",
+                    location=j.get("location") or _join(j.get("city"), j.get("country")),
+                    posted=j.get("postedDate") or j.get("dateCreated") or "",
+                ))
+            offset += len(found)
+            if not found or offset >= total:
+                break
+    return jobs
+
+
+# --- RSS feeds (SuccessFactors career sites that build their pages with JavaScript) ---
+
+_COUNTRY_CODES = {
+    "DE": "Germany", "AT": "Austria", "CH": "Switzerland", "NL": "Netherlands", "BE": "Belgium",
+    "LU": "Luxembourg", "FR": "France", "IT": "Italy", "ES": "Spain", "PT": "Portugal", "IE": "Ireland",
+    "DK": "Denmark", "SE": "Sweden", "NO": "Norway", "FI": "Finland", "PL": "Poland", "CZ": "Czechia",
+    "SK": "Slovakia", "HU": "Hungary", "RO": "Romania", "BG": "Bulgaria", "GR": "Greece", "HR": "Croatia",
+    "SI": "Slovenia", "EE": "Estonia", "LV": "Latvia", "LT": "Lithuania", "GB": "United Kingdom",
+    "US": "United States", "IN": "India", "CN": "China",
+}
+# German federal-state codes that some German employers' feeds give instead of a country.
+# Left out because the same code also means a Chinese province or another country:
+# SH (Shanghai), HE (Hebei), HB (Hubei), SN (Shaanxi), BE (Belgium).
+_GERMAN_STATES = {"BW", "BY", "BB", "HH", "MV", "NI", "NW", "RP", "SL", "ST", "TH"}
+# "Werkstudent Analytics (m/w/d) (Berlin, DE, 10557)": the last bracket holds city, country code, postcode.
+_RSS_PLACE = re.compile(r"\s*\(([^()]*?),\s*([A-Z]{2})(?:,\s*[^()]*)?\)\s*$")
+
+
+def rss_jobs(xml: bytes) -> list[Job]:
+    # SuccessFactors' "no jobs" feed leaves the & in a company name ("MAN Truck & Bus") unescaped.
+    xml = re.sub(rb"&(?!#?\w+;)", b"&amp;", xml)
+    try:
+        root = ElementTree.fromstring(xml)
+    except ElementTree.ParseError as e:
+        raise FetchError("feed is not valid RSS") from e
+    jobs = []
+    for item in root.iter("item"):
+        def text(tag: str, item=item) -> str:
+            el = item.find(tag)
+            return (el.text or "").strip() if el is not None and el.text else ""
+        link, title = text("link"), text("title")
+        if not title:   # Mastodon posts have no title: their text is the post
+            title = _plain(text("description"))[:200]
+        guid = text("guid") or link
+        if not link or guid == "0":   # "No jobs currently available" placeholder
+            continue
+        location = ""
+        m = _RSS_PLACE.search(title)
+        if m:
+            city, code = m.group(1).strip(), m.group(2)
+            country = _COUNTRY_CODES.get(code) or ("Germany" if code in _GERMAN_STATES else code)
+            location = f"{city}, {country}"
+            title = title[:m.start()].strip()
+        if not location:   # Teamtailor: <tt:location><tt:city>..</tt:city><tt:country>..</tt:country>
+            places = []
+            for el in item.iter():
+                if isinstance(el.tag, str) and el.tag.endswith("}location"):
+                    part = {ch.tag.rsplit("}", 1)[-1]: (ch.text or "").strip() for ch in el}
+                    places.append(_join(part.get("city") or part.get("name"), part.get("country")))
+            location = "; ".join(dict.fromkeys(p for p in places[:3] if p))
+        # The description (often the department, e.g. "Fachbereich Informatik") is the category,
+        # which the field filter reads only when the title is generic ("Studentische Hilfskraft").
+        about = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_lib.unescape(text("description")))).strip()
+        jobs.append(Job(id=guid, title=title, url=link, location=location, posted=text("pubDate"),
+                        category=about[:400]))
+    return jobs + atom_jobs(root)
+
+
+_ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def atom_jobs(root: ElementTree.Element) -> list[Job]:
+    """Entries of an Atom feed (e.g. TU Berlin). Universities often give student jobs a generic
+    title ("Studentische Beschäftigung mit 40 Monatsstunden"), so the department (author) and the
+    task summary become the job's category, which the field filter reads when a title is generic."""
+    jobs = []
+    for entry in root.iter(f"{_ATOM}entry"):
+        def text(path: str, entry=entry) -> str:
+            el = entry.find(path)
+            return re.sub(r"\s+", " ", el.text or "").strip() if el is not None else ""
+        link = next((el.get("href", "") for el in entry.findall(f"{_ATOM}link")
+                     if el.get("rel", "alternate") == "alternate"), "")
+        if not link:
+            continue
+        summary = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_lib.unescape(text(f"{_ATOM}summary")))).strip()
+        # The faculty ("Fakultät IV - Elektrotechnik und Informatik,") is too broad to say the field;
+        # the institute, chair and tasks after it are specific.
+        unit = re.sub(r"^(Fakult\w*|Faculty)\s+[IVXLC\d]+\s*[-–:]\s*[^,–]+[,–]\s*", "", text(f"{_ATOM}author/{_ATOM}name"))
+        category = " – ".join(x for x in (unit, summary[:400]) if x)
+        # Portals sharing one system (Stellenticket) show the same vacancy under their own host.
+        ident = text(f"{_ATOM}id") or link
+        vacancy = re.search(r"Vacancy/(\d+)$", ident)
+        jobs.append(Job(id=f"Vacancy/{vacancy.group(1)}" if vacancy else ident, title=text(f"{_ATOM}title"),
+                        url=link, posted=text(f"{_ATOM}published"), category=category,
+                        employer=text(f"{_ATOM}author/{_ATOM}name")))
+    return jobs
+
+
+def rss(c: Company) -> list[Job]:
+    """An RSS job feed. {search} in the URL is replaced by each search term, e.g.
+    https://jobs.example.com/services/rss/job/?keywords=({search})"""
+    template = c.require("url")
+    if "{search}" in template:
+        urls = [template.replace("{search}", quote(t)) for t in _search_terms(c) if t]
+    else:
+        # `more_urls`: further feeds of the same network, read one after another; a job on several
+        # of them (same id) counts once. A feed that fails is skipped while others still work.
+        urls = [template] + [u for u in _as_list(c.options.get("more_urls")) if u]
+    jobs: dict[str, Job] = {}
+    errors = []
+    for url in urls:
+        try:
+            found = rss_jobs(request(url))
+        except FetchError as e:
+            if len(urls) == 1 or "429" in str(e):
+                raise
+            errors.append(e)
+            continue
+        for job in found:
+            jobs.setdefault(job.id, job)
+    if errors and not jobs:
+        raise errors[0]
+    # Only boards of many employers (`many_employers = true`) name the employer in alerts.
+    many = bool(c.options.get("many_employers"))
+    return _placed(c, [j if many else replace(j, employer="") for j in jobs.values()])
+
+
+# --- Job lists embedded as JSON in a page (e.g. SAP's Next.js careers site) ----------
+
+_ID_KEYS = ("id", "jobId", "jobID", "reqId", "requisitionId", "slug")
+_TITLE_KEYS = ("title", "name", "jobTitle", "position")
+_URL_KEYS = ("url", "absoluteUrl", "jobUrl", "jobDetailUrl", "applyUrl", "link", "path", "jobDetailPageUrl", "jobPublicationUrl")
+_LOCATION_KEYS = ("locations", "location", "city", "locationsText", "place")
+
+
+def embedded_jobs(page_html: str, key: str = "jobs", need: str = "") -> list[dict]:
+    """The first JSON list named `key` whose items are objects, from anywhere in a page
+    (also inside escaped strings such as Next.js flight data). With `need`, only a list whose
+    first item has that field counts."""
+    for text in (page_html, page_html.replace('\\"', '"').replace("\\\\", "\\")):
+        for m in re.finditer(rf'"{re.escape(key)}"\s*:\s*\[', text):   # with or without spaces
+            try:
+                value, _ = json.JSONDecoder().raw_decode(text, m.end() - 1)
+            except ValueError:
+                continue
+            if isinstance(value, list) and value and isinstance(value[0], dict) and (not need or need in value[0]):
+                return value
+    return []
+
+
+def _first(obj: dict, keys: tuple[str, ...]) -> object:
+    for k in keys:
+        if obj.get(k) not in (None, "", []):
+            return obj[k]
+    return ""
+
+
+def _place(value: object) -> str:
+    if isinstance(value, list):
+        return "; ".join(_place(v) for v in value[:3] if v)
+    if isinstance(value, dict):
+        country = value.get("country")
+        return _join(value.get("city") or value.get("name") or value.get("label") or value.get("displayName"),
+                     _COUNTRY_CODES.get(str(country), country))
+    return str(value or "")
+
+
+def embedded(c: Company) -> list[Job]:
+    """A page that carries its job list as JSON. {search} in the URL is replaced by each search
+    term; `page_param` (e.g. "page") is added to step through result pages until one is empty.
+    With `payload` (JSON text, {search} replaced too) the request is a POST, for job search APIs."""
+    template = c.require("url")
+    if c.options.get("json_type") == "Joboffer":
+        # Plone lists its public vacancies as direct children. Other "items" lists
+        # contain navigation links. The effective date can be a 1969 placeholder.
+        data = get_json(template)
+        if not isinstance(data.get("items"), list):
+            raise FetchError(f"No Plone items on {template}")
+        return [Job(id=j["@id"], title=j["title"].strip(), url=j["@id"])
+                for j in data["items"] if j.get("@type") == "Joboffer"
+                and urlparse(j["@id"]).netloc == urlparse(template).netloc]
+    key = str(c.options.get("json_key") or "jobs")
+    page_param = c.options.get("page_param")
+    max_pages = int(c.options.get("max_pages") or 10)
+    payload = str(c.options.get("payload") or "")
+    terms = [t for t in _search_terms(c) if t] if "{search}" in template + payload else [""]
+    jobs: list[Job] = []
+    for term in terms:
+        url = template.replace("{search}", quote(term))
+        seen_first: set[str] = set()
+        for page in range(1, (max_pages if page_param else 1) + 1):
+            page_url = url if page == 1 else f"{url}{'&' if '?' in url else '?'}{page_param}={page}"
+            body = json.loads(payload.replace("{search}", json.dumps(term)[1:-1])) if payload else None
+            items = embedded_jobs(request(page_url, payload=body).decode("utf-8", "replace") if body
+                                  else get_text(page_url), key)
+            ids = {str(_first(j, _ID_KEYS)) for j in items}
+            if not items or ids <= seen_first:   # empty, or the site repeats its last page
+                break
+            seen_first = ids
+            for j in items:
+                link = str(_first(j, _URL_KEYS))
+                job_id = str(_first(j, _ID_KEYS) or link)
+                if not job_id:
+                    continue
+                jobs.append(Job(
+                    id=job_id,
+                    title=str(_first(j, _TITLE_KEYS)).strip(),
+                    url=urljoin(page_url, link) if link else page_url,
+                    location=_place(_first(j, _LOCATION_KEYS)),
+                    posted=str(j.get("displayDate") or j.get("postedDate") or j.get("datePosted") or ""),
+                ))
+    return jobs
+
+
+# --- Bundesagentur für Arbeit (Jobbörse): jobs of all German employers ------------------
+
+AGENCY_API = "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs"
+AGENCY_HEADERS = {"X-API-Key": "jobboerse-jobsuche"}   # the public client id used by the Jobbörse web app
+
+
+def agency_page(params: dict) -> tuple[list[dict], int]:
+    data = get_json(f"{AGENCY_API}?{urlencode(params)}", headers=AGENCY_HEADERS)
+    items = data.get("ergebnisliste") or data.get("stellenangebote") or []
+    return items, int(data.get("maxErgebnisse") or 0)
+
+
+def agency_job(j: dict, term: str) -> Job | None:
+    ref = str(j.get("referenznummer") or j.get("refnr") or "")
+    if not ref:
+        return None
+    places = []
+    for loc in j.get("stellenlokationen") or [j.get("arbeitsort") or {}]:
+        a = loc.get("adresse", loc) if isinstance(loc, dict) else {}
+        land = str(a.get("land") or "")
+        country = "Germany" if land.upper() in ("DEUTSCHLAND", "") else land.title()
+        if a.get("ort"):
+            places.append(f"{a['ort']}, {country}")
+    return Job(
+        id=ref,
+        title=str(j.get("stellenangebotsTitel") or j.get("titel") or "").strip(),
+        url=f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{ref}",
+        location="; ".join(dict.fromkeys(places[:3])),
+        posted=str(j.get("datumErsteVeroeffentlichung") or j.get("aktuelleVeroeffentlichungsdatum") or ""),
+        employer=str(j.get("firma") or j.get("arbeitgeber") or "").strip(),
+        category=str(j.get("hauptberuf") or j.get("beruf") or ""),
+        tags=term,
+    )
+
+
+def arbeitsagentur(c: Company) -> list[Job]:
+    """Jobs of all employers in Germany from the Federal Employment Agency's Jobbörse, searched per
+    word and limited to the last `published_days` days (newest jobs only; checked every round).
+    Temp agencies and private recruiters are left out."""
+    days = int(c.options.get("published_days") or 1)
+    max_pages = int(c.options.get("max_pages") or 5)
+    jobs: list[Job] = []
+    for term in [t for t in _search_terms(c) if t]:
+        for page in range(1, max_pages + 1):
+            items, total = agency_page({"was": term, "veroeffentlichtseit": days, "size": 100, "page": page,
+                                        "zeitarbeit": "false", "pav": "false", **(c.options.get("params") or {})})
+            jobs += [job for job in (agency_job(j, term) for j in items) if job]
+            if len(items) < 100 or page * 100 >= total:
+                break
+    return jobs
+
+
+# --- JOIN (join.com): common at German start-ups and small companies ----------------------
+
+def join(c: Company) -> list[Job]:
+    """A company's JOIN board, https://join.com/companies/NAME: the page embeds its job list."""
+    slug = c.require("company")
+    base = f"https://join.com/companies/{quote(slug)}"
+    jobs: list[Job] = []
+    seen: set[str] = set()
+    for page in range(1, 11):
+        items = embedded_jobs(get_text(base if page == 1 else f"{base}?page={page}"), "items")
+        ids = {str(j.get("id")) for j in items}
+        if not items or ids <= seen:      # empty, or the same jobs again: no more pages
+            break
+        seen |= ids
+        for j in items:
+            if not j.get("id") or not j.get("title"):
+                continue
+            city = j.get("city") or {}
+            location = _join(city.get("cityName"), city.get("countryName")) if isinstance(city, dict) else str(city)
+            if "remote" in str(j.get("workplaceType") or j.get("remoteType") or "").lower():
+                location = _join(location, "Remote")
+            jobs.append(Job(
+                id=str(j["id"]),
+                title=str(j["title"]).strip(),
+                url=f"{base}/{j.get('idParam') or j['id']}",
+                location=location,
+            ))
+    return jobs
+
+
+# --- softgarden: very common in the German Mittelstand -----------------------------------
+
+_SOFTGARDEN_ROW = re.compile(
+    r'class="matchElement"\s+id="job_id_(\d+)"(.*?)(?=class="matchElement"|\Z)', re.S)
+
+
+def softgarden_list(page: str, base: str) -> list[Job]:
+    """Jobs in the older softgarden list page, https://NAME.softgarden.io/de/vacancies."""
+    jobs = []
+    for job_id, row in _SOFTGARDEN_ROW.findall(page):
+        title = re.search(rf'href="[^"]*/job/{job_id}/[^"]*"[^>]*>(.*?)</a>', row, re.S)
+        if not title:
+            continue
+        places = [html_lib.unescape(p).strip(" ,\n\t\r") for p in re.findall(r'class="location-view-item">([^<]*)', row)]
+        jobs.append(Job(
+            id=job_id,
+            title=" ".join(html_lib.unescape(re.sub(r"<[^>]+>", " ", title.group(1))).split()),
+            url=f"{base}/job/{job_id}",
+            location="; ".join(dict.fromkeys(p for p in places if p)),
+        ))
+    return jobs
+
+
+def softgarden_feed(data: dict) -> list[Job]:
+    """Jobs in the schema.org feed of newer softgarden career sites, https://HOST/jobs.feed.json."""
+    jobs = []
+    for entry in data.get("dataFeedElement") or []:
+        j = entry.get("item") or {}
+        link = str(j.get("url") or j.get("@id") or "").split("#")[0]
+        number = re.search(r"/jobs?/(\d+)", link)
+        if not link or not j.get("title"):
+            continue
+        jobs.append(Job(
+            id=number.group(1) if number else link,
+            title=html_lib.unescape(str(j["title"])).strip(),
+            url=link,
+            location=posting_location(j),
+            posted=str(j.get("datePosted") or ""),
+        ))
+    return jobs
+
+
+def softgarden(c: Company) -> list[Job]:
+    """`url` is the career site: https://NAME.softgarden.io, or any site with a /jobs.feed.json."""
+    base = c.require("url").rstrip("/")
+    if urlparse(base).netloc.endswith(".softgarden.io"):
+        page = get_text(f"{base}/de/vacancies")
+        if "matchContainer" not in page and "matchElement" not in page:
+            raise FetchError(f"{base}/de/vacancies is not a softgarden job list (has the site moved?)")
+        return softgarden_list(page, base)
+    data = get_json(f"{base}/jobs.feed.json")
+    if not isinstance(data, dict) or "dataFeedElement" not in data:
+        raise FetchError(f"{base}/jobs.feed.json is not a softgarden job feed")
+    return softgarden_feed(data)
+
+
+# --- d.vinci ------------------------------------------------------------------------------
+
+def dvinci(c: Company) -> list[Job]:
+    """`url` is the career site, e.g. https://NAME.dvinci-hr.com. The list is a few MB and also holds
+    recruiters' contact details: only the job's own fields are kept."""
+    base = c.require("url").rstrip("/")
+    data = get_json(f"{base}/jobPublication/list.json")
+    if not isinstance(data, list):
+        raise FetchError(f"{base}/jobPublication/list.json is not a d.vinci job list")
+    jobs = []
+    for j in data:
+        opening = j.get("jobOpening") or {}
+        places = [_join(p.get("name"), (p.get("country") or {}).get("name"))
+                  for p in opening.get("locations") or [] if isinstance(p, dict)]
+        if not j.get("id") or not j.get("jobPublicationURL"):
+            continue
+        jobs.append(Job(
+            id=str(j["id"]),
+            title=str(j.get("position") or j.get("pageTitle") or "").strip(),
+            url=str(j["jobPublicationURL"]),
+            location="; ".join(places[:3]) or str(opening.get("location") or ""),
+            posted=str(j.get("startDate") or ""),
+        ))
+    return jobs
+
+
+# --- onlyfy (formerly Prescreen) -------------------------------------------------------------
+
+ONLYFY_PAGES = 5   # 10 jobs per page, newest first
+
+
+def onlyfy(c: Company) -> list[Job]:
+    """`url` is https://NAME.onlyfy.jobs; each page embeds its ten jobs as JSON."""
+    base = c.require("url").rstrip("/")
+    jobs: list[Job] = []
+    seen: set[str] = set()
+    for page in range(1, int(c.options.get("max_pages") or ONLYFY_PAGES) + 1):
+        text = get_text(f"{base}/de?page={page}")
+        if page == 1 and "jobsData" not in text:
+            raise FetchError(f"{base} has no onlyfy job list (has the site moved?)")
+        items = [j for j in embedded_jobs(text, "data", need="jobAdUrl") if j.get("id")]
+        ids = {str(j["id"]) for j in items}
+        if not items or ids <= seen:
+            break
+        seen |= ids
+        jobs += [Job(id=str(j["id"]), title=str(j.get("title") or "").strip(), url=str(j["jobAdUrl"]),
+                     location=str(j.get("cityName") or ""), posted=str(j.get("publishedAt") or ""))
+                 for j in items if j.get("jobAdUrl")]
+        if len(items) < 10:
+            break
+    return jobs
+
+
+# --- Beesite "Global Jobboard" (Mercedes-Benz, Porsche, Commerzbank, Lufthansa, KfW, ...) --------
+
+BEESITE_FIELDS = ["ID", "PositionID", "PositionTitle", "PositionURI", "PositionLocation.CountryName",
+                  "PositionLocation.CityName", "PublicationStartDate"]
+
+
+def beesite(c: Company) -> list[Job]:
+    """`url` is the site's public search address; `codes` are its career-level codes for student jobs
+    (they differ per employer). Newest first, 100 per request."""
+    base = c.require("url")
+    codes = [x for x in _as_list(c.options.get("codes")) if x]
+    criteria = [{"CriterionName": "CareerLevel.Code", "CriterionValue": codes}] if codes else []
+    size, jobs = 100, []
+    for page in range(int(c.options.get("max_pages") or 5)):
+        query = {"LanguageCode": "DE",
+                 "SearchParameters": {"FirstItem": page * size + 1, "CountItem": size,
+                                      "Sort": [{"Criterion": "PublicationStartDate", "Direction": "DESC"}],
+                                      "MatchedObjectDescriptor": BEESITE_FIELDS},
+                 "SearchCriteria": criteria}
+        result = get_json(f"{base}?data={quote(json.dumps(query))}").get("SearchResult") or {}
+        items = result.get("SearchResultItems") or []
+        for item in items:
+            j = item.get("MatchedObjectDescriptor") or {}
+            if not j.get("PositionURI"):
+                continue
+            places = [_join(p.get("CityName"), p.get("CountryName")) for p in j.get("PositionLocation") or []]
+            jobs.append(Job(
+                id=str(j.get("PositionID") or j.get("ID")),   # Mercedes posts one job under several IDs
+                title=str(j.get("PositionTitle") or "").strip(),
+                url=str(j["PositionURI"]),
+                location="; ".join(dict.fromkeys(p for p in places[:3] if p)),
+                posted=str(j.get("PublicationStartDate") or ""),
+            ))
+        if len(items) < size or (page + 1) * size >= int(result.get("SearchResultCountAll") or 0):
+            break
+    return jobs
+
+
+# --- Arbeitnow: free public job API, Germany-focused, newest first, updated hourly -------------
+
+def arbeitnow(c: Company) -> list[Job]:
+    """The newest jobs of all companies on Arbeitnow (https://www.arbeitnow.com/api/job-board-api).
+    Its terms ask not to abuse the free API: read only the newest pages, about once an hour."""
+    max_pages = int(c.options.get("max_pages") or 2)
+    jobs: list[Job] = []
+    for page in range(1, max_pages + 1):
+        data = get_json(f"https://www.arbeitnow.com/api/job-board-api?page={page}")
+        for j in data.get("data") or []:
+            slug = str(j.get("slug") or j.get("url") or "")
+            if not slug:
+                continue
+            location = str(j.get("location") or "")
+            if j.get("remote") and "remote" not in location.lower():
+                location = _join(location, "Remote")
+            created = j.get("created_at")
+            jobs.append(Job(
+                id=slug,
+                title=str(j.get("title") or "").strip(),
+                url=str(j.get("url") or f"https://www.arbeitnow.com/view/{slug}"),
+                location=location,
+                posted=datetime.fromtimestamp(created, tz=timezone.utc).isoformat()
+                if isinstance(created, (int, float)) else "",
+                employer=str(j.get("company_name") or "").strip(),
+            ))
+        if not (data.get("links") or {}).get("next"):
+            break
+    return jobs
+
+
+# --- Location of a single job, read from its own page (for sources that list none) ---------
+
+_LOCATION_LABEL = re.compile(
+    r"\b(?:Location\(s\)|Locations?|Job location|Standorte?|Arbeitsort|Einsatzort|Dienstort|Lieu)\s*:?\s*"
+    r"([^<>|\n]{3,120}?)(?=\s{2,}|\s(?:Job ID|Job Family|Company|Organization|Unternehmen|Bereich|Department)\b|$)",
+    re.IGNORECASE)
+
+
+# Job pages are read as HTML: some sites (Workday) answer an "Accept: application/json" request
+# for a page with a small redirect stub instead.
+_HTML = {"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"}
+
+
+def _is_posting(item: object) -> bool:
+    """A schema.org JobPosting, also when the page leaves out its @type (Workday does)."""
+    return isinstance(item, dict) and ("JobPosting" in str(item.get("@type"))
+                                       or ("title" in item and ("datePosted" in item or "jobLocation" in item)))
+
+
+def posting_location(item: dict) -> str:
+    """The places in a schema.org JobPosting."""
+    places = item.get("jobLocation") or []
+    found = []
+    for pl in places if isinstance(places, list) else [places]:
+        addr = pl.get("address") if isinstance(pl, dict) else None
+        if isinstance(addr, dict):
+            country = addr.get("addressCountry")
+            country = country.get("name") if isinstance(country, dict) else country
+            country = _COUNTRY_CODES.get(str(country), country)
+            found.append(_join(addr.get("addressLocality"), addr.get("addressRegion"), country))
+    return "; ".join(dict.fromkeys(f for f in found if f))
+
+
+def page_location(url: str) -> str:
+    """Where a job is, read from its own page: schema.org JobPosting data, else a "Location:" label."""
+    page = get_text(url, headers=_HTML)
+    for block in re.findall(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', page, re.S | re.I):
+        try:
+            data = json.loads(block.strip())
+        except ValueError:
+            continue
+        for item in data if isinstance(data, list) else data.get("@graph", [data]) if isinstance(data, dict) else []:
+            if not _is_posting(item):
+                continue
+            found = posting_location(item)
+            if found:
+                return found
+    # Visible text only: scripts and styles often contain words like "location".
+    visible = re.sub(r"<(script|style|noscript)\b.*?</\1>", " ", page, flags=re.S | re.I)
+    visible = html_lib.unescape(re.sub(r"<[^>]+>", "  ", visible))
+    for m in _LOCATION_LABEL.finditer(visible):
+        value = re.sub(r"\s+", " ", m.group(1)).strip(" -,:")
+        if re.search(r"[=;{}()]|https?:", value):   # code or a link, not a place
+            continue
+        return value
+    return ""
+
+
+_PRIVACY = re.compile(r"[^.!?]*(personal data|personenbezogen|datenschutz|data protection|privacy|gdpr|dsgvo"
+                      r"|donnees personnelles|cookies?)[^.!?]*[.!?]?", re.I)
+
+
+def page_description(url: str) -> str:
+    """The job's own description, read from its page: schema.org JobPosting data, else the page's
+    summary (meta description). Menus and footers are not read: they name fields on every page.
+    Sentences about data protection are dropped ("we process your personal data")."""
+    page = get_text(url, headers=_HTML)
+    text = ""
+    for block in re.findall(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', page, re.S | re.I):
+        try:
+            data = json.loads(block.strip(), strict=False)   # pages often break lines inside texts
+        except ValueError:
+            continue
+        for item in data if isinstance(data, list) else data.get("@graph", [data]) if isinstance(data, dict) else []:
+            if _is_posting(item):
+                text = " ".join(str(item.get(k) or "") for k in ("description", "qualifications", "responsibilities",
+                                                                   "skills", "occupationalCategory", "industry"))
+                break
+        if text:
+            break
+    if not text:
+        m = re.search(r'<meta[^>]+(?:name|property)="(?:og:)?description"[^>]+content="([^"]*)"', page, re.I)
+        text = m.group(1) if m else ""
+    text = html_lib.unescape(re.sub(r"<[^>]+>", " ", html_lib.unescape(text)))
+    return re.sub(r"\s+", " ", _PRIVACY.sub(" ", text)).strip()[:3000]
+
+
+# --- Any other page: collect links that look like job postings ------------
+
+DEFAULT_LINK_PATTERN = (
+    r"/(jobs?|careers?|positions?|openings?|opportunit(y|ies)|vacanc(y|ies)|requisitions?|roles?)"
+    r"/[^/?#]+"
+)
+
+
+class _LinkCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.links: list[tuple[str, str]] = []
+        self._href: str | None = None
+        self._text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self._href = dict(attrs).get("href")
+            self._text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._href is not None:
+            self._text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._href is not None:
+            self.links.append((self._href, " ".join("".join(self._text).split())))
+            self._href = None
+
+
+_LINK_LOCATION = re.compile(r"\s+(?:Location|Standort|Ort|Lieu)\s*:\s*(.+?)(?:\s+(?:Category|Kategorie|Bereich|Job ID)\s*:.*)?$",
+                            re.IGNORECASE)
+
+
+def html_links(page_url: str, html: str, pattern: str | None) -> list[Job]:
+    regex = re.compile(pattern or DEFAULT_LINK_PATTERN, re.IGNORECASE)
+    collector = _LinkCollector()
+    collector.feed(html)
+    base = page_url.split("#")[0].rstrip("/")
+    jobs: dict[str, Job] = {}
+    for href, text in collector.links:
+        if not href or href.startswith(("mailto:", "tel:", "javascript:")):
+            continue
+        absolute = urljoin(page_url, href).split("#")[0]
+        if not absolute.startswith("http") or absolute.rstrip("/") == base:
+            continue
+        if not regex.search(absolute):
+            continue
+        title = text or absolute.rstrip("/").rsplit("/", 1)[-1].replace("-", " ")
+        location = ""
+        m = _LINK_LOCATION.search(title)
+        if m:   # "Intern X Location: Ghent, Belgium Category: R&D" -> title + location
+            location = m.group(1).strip()
+            title = title[:m.start()].strip()
+        if absolute not in jobs or (text and not jobs[absolute].title):
+            jobs[absolute] = Job(id=absolute, title=title[:200], url=absolute, location=location)
+    return list(jobs.values())
+
+
+def html(c: Company) -> list[Job]:
+    """Read job links from a page. A {search} in the URL is replaced by each search term in turn,
+    e.g. https://jobs.example.com/search/?q={search}&sortColumn=referencedate&sortDirection=desc"""
+    template = c.require("url")
+    pattern = c.options.get("link_pattern")
+    if "{search}" in template:
+        terms = c.options.get("search") or []
+        terms = [terms] if isinstance(terms, str) else list(terms)
+        if not terms:
+            raise ConfigError(f'Company "{c.name}" has {{search}} in its url but no search terms')
+        urls = [template.replace("{search}", quote(str(t))) for t in terms]
+    else:
+        urls = [template]
+    jobs: list[Job] = []
+    for url in urls:
+        jobs += html_links(url, get_text(url), pattern)
+    # Some sites wrap a whole job card in its link: `title_end` cuts the title where the card's other
+    # text starts (CHECK24: "<title> Teilen <unit> <city> Was Du mitbringst ..."). `location` names the
+    # place of every job, for sites whose jobs are all in one country.
+    end = c.options.get("title_end")
+    place = str(c.options.get("location") or "")
+    if end or place:
+        jobs = [replace(j, title=re.split(str(end), j.title, maxsplit=1)[0].strip() if end else j.title,
+                        location=j.location or place) for j in jobs]
+    if not jobs and "{search}" not in template:
+        raise FetchError(
+            f"No job links found on {template}. The page may load its jobs with JavaScript: "
+            f"try `jobwatcher detect {template}`, or set link_pattern for this company."
+        )
+    return jobs
+
+
+# --- EURES: the EU's own job portal (public employment services of 31 countries) -------------------
+
+EURES_API = "https://europa.eu/eures/api/jv-searchengine/public/jv-search/search"
+EURES_JOB = "https://europa.eu/eures/portal/jv-se/jv-details/{id}?lang=en"
+# Germany is left out by default: nearly all its EURES jobs come from the Federal Employment Agency,
+# which is read directly (type "arbeitsagentur").
+EURES_COUNTRIES = ["at", "be", "bg", "hr", "cy", "cz", "dk", "ee", "fi", "fr", "gr", "hu", "ie", "is", "it",
+                   "lv", "li", "lt", "lu", "mt", "nl", "no", "pl", "pt", "ro", "sk", "si", "es", "se", "ch"]
+COUNTRY_NAMES = {"at": "Austria", "be": "Belgium", "bg": "Bulgaria", "hr": "Croatia", "cy": "Cyprus",
+                 "cz": "Czechia", "dk": "Denmark", "ee": "Estonia", "fi": "Finland", "fr": "France",
+                 "de": "Germany", "gr": "Greece", "el": "Greece", "hu": "Hungary", "ie": "Ireland",
+                 "is": "Iceland", "it": "Italy", "lv": "Latvia", "li": "Liechtenstein", "lt": "Lithuania",
+                 "lu": "Luxembourg", "mt": "Malta", "nl": "Netherlands", "no": "Norway", "pl": "Poland",
+                 "pt": "Portugal", "ro": "Romania", "sk": "Slovakia", "si": "Slovenia", "es": "Spain",
+                 "se": "Sweden", "ch": "Switzerland"}
+
+
+def eures(c: Company) -> list[Job]:
+    """Search words in job titles, newest first, in `countries` (default: the EU/EEA and Switzerland
+    without Germany). EURES re-dates old jobs when they are edited, so only jobs created in the last
+    `published_days` count. The description is kept as the job's category, so a generic title
+    ("Internship") can still match on its field. Its robots.txt asks for 10 s between requests."""
+    countries = [x for x in _as_list(c.options.get("countries")) if x] or EURES_COUNTRIES
+    days = float(c.options.get("published_days") or 3)
+    newest = datetime.now(timezone.utc).timestamp() * 1000 - days * 86_400_000
+    jobs: dict[str, Job] = {}
+    for term in [t for t in _search_terms(c) if t]:
+        payload = {"resultsPerPage": 50, "page": 1, "sortSearch": "MOST_RECENT",
+                   "keywords": [{"keyword": term, "specificSearchCode": "TITLE"}],
+                   "publicationPeriod": "LAST_WEEK" if days > 1 else "LAST_DAY",
+                   "occupationUris": [], "skillUris": [], "requiredExperienceCodes": [],
+                   "positionScheduleCodes": [], "sectorCodes": [], "educationAndQualificationLevelCodes": [],
+                   "positionOfferingCodes": [], "locationCodes": countries, "euresFlagCodes": [],
+                   "otherBenefitsCodes": [], "requiredLanguages": [], "minNumberPost": None,
+                   "sessionId": "jobwatcher"}
+        data = post_json(EURES_API, payload)
+        if not isinstance(data, dict) or "jvs" not in data:
+            raise FetchError("EURES answered without a job list (has the search moved?)")
+        for j in data.get("jvs") or []:
+            jid, created = str(j.get("id") or ""), j.get("creationDate")
+            try:
+                created = float(created)
+            except (TypeError, ValueError):
+                created = None
+            if not jid or jid in jobs or (created is not None and created < newest):
+                continue
+            places = []
+            for country in j.get("locationMap") or {}:
+                name = COUNTRY_NAMES.get(str(country).lower(), str(country))
+                if name not in places:
+                    places.append(name)
+            employer = j.get("employer")
+            if isinstance(employer, dict):
+                employer = employer.get("name") or ""
+            description = re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", str(j.get("description") or ""))))
+            jobs[jid] = Job(id=jid, title=str(j.get("title") or "").strip(), url=EURES_JOB.format(id=jid),
+                            location=", ".join(places),
+                            posted=datetime.fromtimestamp(created / 1000, tz=timezone.utc).isoformat()
+                            if created else "",
+                            employer="" if re.fullmatch(r"(?i)\s*(none|null|n/?a|non renseign\w*|not specified|"
+                                                        r"nicht angegeben|onbekend|-)?\s*", str(employer or ""))
+                            else str(employer),
+                            category=description[:600], tags=term)
+    return list(jobs.values())
+
+
+# --- Deel job boards (Klarna, ...): https://jobs.deel.com/NAME ------------------------------------
+
+def deel(c: Company) -> list[Job]:
+    """`url` is https://jobs.deel.com/NAME. The page carries every open job as JSON ("jobPostings");
+    robots.txt allows the pages (only /api/ is disallowed). One request per check."""
+    base = c.require("url").rstrip("/")
+    items = embedded_jobs(get_text(base), "jobPostings", need="title")
+    if not items:
+        raise FetchError(f"{base} has no Deel job list (has the board moved?)")
+    jobs = []
+    for j in items:
+        places = []
+        for loc in (j.get("job") or {}).get("jobLocations") or []:
+            where = loc.get("location") or {} if isinstance(loc, dict) else {}
+            country = (where.get("country") or {}).get("name") if isinstance(where.get("country"), dict) else ""
+            place = ", ".join(x for x in (str(where.get("name") or ""), str(country or "")) if x)
+            if place and place not in places:
+                places.append(place)
+        jobs.append(Job(id=str(j["id"]), title=str(j.get("title") or "").strip(),
+                        url=f"{base}/job-details/{j['id']}/overview", location="; ".join(places),
+                        posted=str(j.get("createdAt") or "")))
+    return jobs
+
+
+# --- Jibe (iCIMS career sites: Booking.com, ...) ---------------------------------
+
+JIBE_PAGES = 5
+
+
+def jibe(c: Company) -> list[Job]:
+    """`url` is the site's job list, e.g. https://jobs.booking.com/booking/jobs; a job opens at
+    `url`/<slug>. The site's own /api/jobs lists the newest first, 10 per page."""
+    base = c.require("url").rstrip("/")
+    parts = urlparse(base)
+    api = f"{parts.scheme}://{parts.netloc}/api/jobs"
+    extra = str(c.options.get("params") or "")
+    jobs: list[Job] = []
+    for page in range(1, int(c.options.get("max_pages") or JIBE_PAGES) + 1):
+        data = get_json(f"{api}?page={page}&sortBy=posted_date&descending=true&internal=false"
+                        + (f"&{extra}" if extra else ""))
+        if not isinstance(data, dict) or "jobs" not in data:
+            raise FetchError(f"{api} is not a Jibe job list (has the site moved?)")
+        items = [j.get("data") or {} for j in data.get("jobs") or []]
+        for d in items:
+            slug = str(d.get("slug") or d.get("req_id") or "")
+            if not slug:
+                continue
+            place = str(d.get("full_location") or "") or ", ".join(
+                str(d[k]) for k in ("city", "state", "country") if d.get(k))
+            jobs.append(Job(id=slug, title=str(d.get("title") or "").strip(), url=f"{base}/{slug}",
+                            location=place, posted=str(d.get("posted_date") or "")))
+        if len(items) < 10 or page * 10 >= int(data.get("totalCount") or 0):
+            break
+    return jobs
+
+
+def bsh(c: Company) -> list[Job]:
+    """BSH's German list includes dates and locations, saving a visit to each posting."""
+    url = c.require("url")
+    jobs = []
+    for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", get_text(url), re.I | re.S):
+        link = re.search(r'href="(/(\d+)-[^"/]+/de/job\.html)"[^>]*>(.*?)</a>', row, re.S)
+        if not link:
+            continue
+        places = re.findall(r'<span\b[^>]*\btitle="([^"]+)"', row)
+        date = re.search(r'index-job-portal-valid-from"[^>]*>\s*(\d{2})\.(\d{2})\.(\d{4})', row)
+        jobs.append(Job(id=link[2], url=urljoin(url, link[1]),
+                        title=html_lib.unescape(re.sub(r"<[^>]+>", "", link[3])).strip(),
+                        location=html_lib.unescape("; ".join(dict.fromkeys(places))),
+                        posted=f"{date[3]}-{date[2]}-{date[1]}" if date else ""))
+    if not jobs:
+        raise FetchError(f"No BSH job rows on {url}")
+    return jobs
+
+
+def oracle(c: Company) -> list[Job]:
+    """Oracle Recruiting's public Candidate Experience board, newest 100 in one request."""
+    board = c.require("url").rstrip("/").removesuffix("/jobs")
+    site = c.options.get("site_number") or board.rsplit("/", 1)[-1]
+    api = urljoin(board, "/hcmRestApi/resources/latest/recruitingCEJobRequisitions")
+    data = get_json(f"{api}?onlyData=true&expand=requisitionList.secondaryLocations"
+                    f"&finder=findReqs;siteNumber={quote(str(site), safe='')},sortBy=POSTING_DATES_DESC,limit=100,offset=0")
+    items = data.get("items") or []
+    if not items or not isinstance(items[0].get("requisitionList"), list):
+        raise FetchError(f"No Oracle requisition list for {c.name}")
+    jobs = []
+    for row in items[0]["requisitionList"]:
+        # Hermès sometimes returns an unpublished title alongside valid postings.
+        # Leave it unseen so it can be matched when the title becomes available.
+        if not row.get("Id") or not (row.get("Title") or "").strip():
+            continue
+        job_id = str(row["Id"])
+        places = [row.get("PrimaryLocation") or row.get("PrimaryLocationCountry")]
+        places.extend(loc.get("Name") or loc.get("CountryCode") for loc in row.get("secondaryLocations") or [])
+        jobs.append(Job(id=job_id, title=html_lib.unescape(row["Title"]).strip(),
+                        url=f"{board}/job/{quote(job_id, safe='')}",
+                        location="; ".join(dict.fromkeys(p for p in places if p)),
+                        posted=row.get("PostedDate") or "", category=row.get("ShortDescriptionStr") or ""))
+    return jobs
+
+
+def dynatrace(c: Company) -> list[Job]:
+    """The career site's own Coveo query. Only accept links to its job pages."""
+    board = c.require("url").rstrip("/") + "/"
+    data = post_json(urljoin(board, "/api/coveo/search/"), {
+        "q": None, "numberOfResults": 1000, "wildcards": True,
+        "fieldsToInclude": ["office_locations", "country", "job_id"], "facets": [],
+    })
+    jobs = []
+    for row in data["results"]:
+        link = row["uri"].rstrip("/")
+        if not link.startswith(board) or not link[len(board):].isdigit():
+            continue
+        raw = row["raw"]
+        places = (raw.get("office_locations") or []) + (raw.get("country") or [])
+        jobs.append(Job(id=link[len(board):], title=row["title"], url=link + "/", location=_join(*places)))
+    if not jobs:
+        raise FetchError("No Dynatrace job links in search response")
+    return jobs
+
+
+def _plain(html_text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_lib.unescape(html_text or ""))).strip()
+
+
+def _placed(c: Company, jobs: list[Job]) -> list[Job]:
+    """Posts from forums and social sites (`place_in_text = true`): kept only if their text names a
+    European place, which becomes the job's location."""
+    if not c.options.get("place_in_text"):
+        return jobs
+    out = []
+    for j in jobs:
+        text = f"{j.title} {j.category}"
+        if c.options.get("offer_words") and not _OFFER.search(fold(text)):
+            continue   # "finally submitted my #thesis" is a post about a thesis, not an offer
+        place = c.filters.place_in(text)
+        if place:
+            out.append(replace(j, location=place))
+    return out
+
+
+# Wording that offers a job or thesis, in German and English (for social posts, `offer_words = true`).
+_OFFER = re.compile(r"\b(such(e|en|t)|gesucht|biete[nt]?|angebot\w*|ausgeschrieben|ausschreibung|offene?n? (stelle|thema|themen|position)"
+                    r"|zu vergeben|bewerb\w*|melde (dich|euch)|interesse\w*|looking for|we are hiring|hiring|we offer|"
+                    r"open (position|thesis|topic|role)s?|available|apply|vacanc\w*|join (us|our)|position)\b")
+
+
+HN_SEARCH = "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=6"
+
+
+def hn_hiring(c: Company) -> list[Job]:
+    """Hacker News' monthly "Ask HN: Who is hiring?" thread, through the free Algolia HN API: one
+    search for the newest thread, one request for its posts. Each top-level post is a job; its first
+    line ("Company | Role | Place | ...") is the title, the rest the category. Many posts name several
+    roles further down: a student word found there is added to the title."""
+    hits = get_json(HN_SEARCH).get("hits") or []
+    story = next((h for h in hits if str(h.get("title", "")).startswith("Ask HN: Who is hiring?")), None)
+    if not story:
+        raise FetchError("No 'Who is hiring?' thread found on Hacker News")
+    thread = get_json(f"https://hn.algolia.com/api/v1/items/{story['objectID']}")
+    student = c.filters._include
+    jobs = []
+    for post in thread.get("children") or []:
+        raw = post.get("text") or ""
+        if not raw:
+            continue
+        first, _, rest = raw.partition("<p>")
+        title, body = _plain(first)[:200], _plain(rest)
+        if student and not student.search(fold(title)):
+            m = student.search(fold(body))
+            if m:
+                title += f" · also: {m.group(0)}"
+        jobs.append(Job(id=f"hn-{post['id']}", title=title, url=f"https://news.ycombinator.com/item?id={post['id']}",
+                        posted=post.get("created_at") or "", category=body[:3000],
+                        employer=title.split("|")[0].strip()[:80]))
+    return _placed(c, jobs)
+
+
+_BLOCK = re.compile(r"<(li|tr|h[2-5]|p|dt|dd)\b[^>]*>(.*?)</\1>", re.I | re.S)
+_CHROME = re.compile(r"<(nav|header|footer|script|style|noscript|form|aside)\b.*?</\1>", re.I | re.S)
+_BOILER = re.compile(r"(?i)impressum|datenschutz|privacy|cookie|copyright|©|barrierefrei|accessibility|sitemap|"
+                     r"kontakt|contact us|newsletter|login|anmelden|startseite|home page")
+
+
+def page_blocks(page: str) -> list[str]:
+    """The text blocks of a page's main content (list items, table rows, headings, paragraphs),
+    without menus, headers, footers and scripts: on a chair's "open theses" page, each is one topic."""
+    body = _CHROME.sub(" ", page)
+    blocks = []
+    for _, inner in _BLOCK.findall(body):
+        text = _plain(inner)
+        if 25 <= len(text) <= 500 and not _BOILER.search(text) and text not in blocks:
+            blocks.append(text)
+    return blocks
+
+
+def pagewatch(c: Company) -> list[Job]:
+    """Pages that list open thesis topics as text (university chairs: "MT: Learning X, contact Y"),
+    not as job links. Each text block is a "job" whose id is its text; the first check saves them all
+    silently, so only blocks added later alert, linking to the page. A page redesign shows up as many
+    new blocks at once: the watcher saves those without alerting (PAGEWATCH_MAX_NEW)."""
+    prefix = str(c.options.get("prefix") or "Thesis topic: ")
+    jobs = []
+    for url in [c.require("url")] + [u for u in _as_list(c.options.get("more_urls")) if u]:
+        for block in page_blocks(get_text(url, headers=_HTML)):
+            key = hashlib.sha1(f"{url} {fold(block)}".encode()).hexdigest()[:16]
+            jobs.append(Job(id=f"page-{key}", title=prefix + block[:200], url=url,
+                            location=str(c.options.get("location") or ""), category=block,
+                            employer=urlparse(url).netloc.removeprefix("www.")))
+    if not jobs:
+        raise FetchError(f"No text blocks found on {c.options.get('url')}")
+    return jobs
+
+
+def xmljobs(c: Company) -> list[Job]:
+    """A plain XML job export: <jobs><job><title/><url/><location/>... (Helmholtz's feed for
+    hochschul-job.de: all Helmholtz centres in one file, `<institute>` the employer, `<position>`
+    the kind of job, e.g. "Diplom & Master" for theses). Element names can be set with `fields`."""
+    names = {"item": "job", "title": "title", "url": "url", "location": "location",
+             "employer": "institute", "category": "position", **dict(c.options.get("fields") or {})}
+    root = ElementTree.fromstring(request(c.require("url")))
+    jobs: dict[str, Job] = {}
+    for item in root.iter(names["item"]):
+        def text(key: str, item: ElementTree.Element = item) -> str:
+            return html_lib.unescape((item.findtext(names[key]) or "").strip())
+        url, title = text("url"), text("title")
+        if url and title:
+            jobs.setdefault(url, Job(id=url, title=title, url=url, location=text("location"),
+                                     category=text("category"), employer=text("employer")))
+    if not jobs:
+        raise FetchError(f"No <{names['item']}> entries in {c.options.get('url')}")
+    return list(jobs.values())
+
+
+def markdown(c: Company) -> list[Job]:
+    """A job list kept as Markdown tables in a public GitHub repository (read from
+    raw.githubusercontent.com), with columns company | title | location | link, e.g.
+    LorenzoLaCorte/european-tech-internships-2026. Rows of many employers: the company column
+    becomes the job's employer. The link is the job's id."""
+    text = get_text(c.require("url"))
+    jobs: dict[str, Job] = {}
+    cols: list[str] = []
+    for line in text.splitlines():
+        if not line.startswith("|"):
+            cols = []
+            continue
+        cells = [x.strip() for x in line.strip().strip("|").split("|")]
+        if set("".join(cells)) <= set("-: "):
+            continue
+        low = [x.lower() for x in cells]
+        if "company" in low and "title" in low:
+            cols = low
+            continue
+        if not cols:
+            continue
+        row = dict(zip(cols, cells, strict=False))   # rows can carry an extra empty cell
+        link = re.search(r"\((https?://[^)\s]+)\)", row.get("link", "")) or re.search(r"https?://\S+", row.get("link", ""))
+        title = re.sub(r"[*_`]", "", row.get("title", "")).strip()
+        if not link or not title:
+            continue
+        url = link.group(1) if link.lastindex else link.group(0)
+        employer = re.sub(r"[*_`]", "", row.get("company", "")).strip()
+        jobs.setdefault(url, Job(id=url, title=title, url=url, location=row.get("location", ""),
+                                 employer=employer.title() if employer.islower() else employer))
+    if not jobs:
+        raise FetchError(f"No job table rows (company | title | location | link) in {c.options.get('url')}")
+    return list(jobs.values())
+
+
+READERS = {
+    "markdown": markdown,
+    "xmljobs": xmljobs,
+    "hn_hiring": hn_hiring,
+    "pagewatch": pagewatch,
+    "bsh": bsh,
+    "oracle": oracle,
+    "dynatrace": dynatrace,
+    "greenhouse": greenhouse,
+    "lever": lever,
+    "ashby": ashby,
+    "smartrecruiters": smartrecruiters,
+    "workable": workable,
+    "workday": workday,
+    "personio": personio,
+    "recruitee": recruitee,
+    "eightfold": eightfold,
+    "phenom": phenom,
+    "rss": rss,
+    "embedded": embedded,
+    "arbeitsagentur": arbeitsagentur,
+    "arbeitnow": arbeitnow,
+    "join": join,
+    "softgarden": softgarden,
+    "dvinci": dvinci,
+    "onlyfy": onlyfy,
+    "beesite": beesite,
+    "html": html,
+    "jibe": jibe,
+    "eures": eures,
+    "deel": deel,
+}

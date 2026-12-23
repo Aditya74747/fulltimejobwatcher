@@ -1,0 +1,20 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class Job:
+    """One job posting, as read from a company's career page."""
+
+    id: str
+    title: str
+    url: str
+    location: str = ""
+    posted: str = ""
+    # Optional extras (not stored): employer name for job-board sources that list many employers,
+    # the listed occupation, and the search words that found the job.
+    employer: str = field(default="", compare=False)
+    category: str = field(default="", compare=False)
+    tags: str = field(default="", compare=False)
+    note: str = field(default="", compare=False)      # extra line for the alert, e.g. "reposted"

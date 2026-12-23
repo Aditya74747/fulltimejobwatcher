@@ -1,0 +1,602 @@
+"""Check every company once, or keep checking on a timer."""
+
+from __future__ import annotations
+
+import logging
+import random
+import re
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
+
+from . import http, market
+from .alert_text import KINDS, _find
+from .config import fold, Company, Config
+from .models import Job
+from .notify import Notifier, send_all
+from .sources import fetch_jobs, page_description, page_location, page_posting
+from .store import Store
+
+log = logging.getLogger(__name__)
+
+MAX_SKIP_ROUNDS = 12  # a failing site is retried at least every 12 rounds (2 hours at 10 minutes)
+# Errors that mean the board itself is gone or has changed, not a passing hiccup: after
+# PERMANENT_AFTER failures in a row such a company is tried once a day (96 rounds of 15 minutes).
+PERMANENT_ERROR = re.compile(r"HTTP (404|410)\b|No sitemap|No job links|No job table|not valid (RSS|XML)|"
+                             r"found 0 jobs|larger than \d+ MB|No .* entries|No text blocks", re.IGNORECASE)
+PERMANENT_AFTER = 3
+PERMANENT_SKIP_ROUNDS = 96
+
+
+@dataclass
+class CheckResult:
+    alerted: dict[str, list[Job]] = field(default_factory=dict)
+    failed: dict[str, str] = field(default_factory=dict)
+    baselined: dict[str, int] = field(default_factory=dict)
+    skipped: list[str] = field(default_factory=list)
+    not_due: list[str] = field(default_factory=list)   # heavy platforms waiting for their next slot
+    reposts: dict[str, list[tuple[Job, int]]] = field(default_factory=dict)  # dropped: (job, days since first copy)
+    off_hours: dict[str, list[tuple[Job, str]]] = field(default_factory=dict)  # held back: (job, "Sat 23:10")
+    groups: dict[str, int] = field(default_factory=dict)   # trial / active / quiet / retired: companies in each
+    retired: list[str] = field(default_factory=list)       # not checked any more (see `group`)
+    deferred: list[str] = field(default_factory=list)      # due, but over their site's time budget: next round
+    duplicates: dict[str, list[tuple[Job, str]]] = field(default_factory=dict)  # (job, company that listed it first)
+
+
+class Backoff:
+    """Check a site that keeps failing less and less often, instead of every round.
+
+    With a store, the counts are saved in the database, so separate `check` runs
+    (Task Scheduler, GitHub Actions) back off as well as one long `watch`.
+    """
+
+    def __init__(self, store: Store | None = None) -> None:
+        self.store = store
+        self.failures: dict[str, int] = {}
+        self.wait_rounds: dict[str, int] = {}
+        if store is not None:
+            self.failures, self.wait_rounds = store.load_backoff()
+
+    def _save(self, name: str) -> None:
+        if self.store is not None:
+            self.store.save_backoff(name, self.failures.get(name, 0), self.wait_rounds.get(name, 0))
+
+    def due(self, name: str) -> bool:
+        left = self.wait_rounds.get(name, 0)
+        if left > 0:
+            self.wait_rounds[name] = left - 1
+            self._save(name)
+            return False
+        return True
+
+    def failed(self, name: str, error: str = "") -> int:
+        n = self.failures.get(name, 0) + 1
+        self.failures[name] = n
+        self.wait_rounds[name] = min(2 ** (n - 1) - 1, MAX_SKIP_ROUNDS)  # skip 0, 1, 3, 7, 12... rounds
+        if n >= PERMANENT_AFTER and PERMANENT_ERROR.search(error):
+            # The board is gone or changed (404, no sitemap, no job links): asking every 3 hours
+            # only costs requests. Once a day still notices when it comes back.
+            self.wait_rounds[name] = PERMANENT_SKIP_ROUNDS
+        self._save(name)
+        return self.wait_rounds[name]
+
+    def succeeded(self, name: str) -> None:
+        had = name in self.failures or name in self.wait_rounds
+        self.failures.pop(name, None)
+        self.wait_rounds.pop(name, None)
+        if had:
+            self._save(name)
+
+
+# Companies earn their place (owner's choice, 2026-12-16). A new company is checked at full speed
+# for a trial. One that never lists a matching student job is then checked once a day, and after
+# RETIRE_DAYS it is not checked at all (`jobwatcher prune` takes it out of config.toml). A matching
+# job at any check puts it back to full speed for good.
+TRIAL_DAYS = 14
+QUIET_EVERY_MINUTES = 24 * 60
+RETIRE_DAYS = 60
+
+
+def group(company: Company, watched_since: str | None, last_match: str | None,
+          now: datetime | None = None) -> str:
+    """trial, active, quiet or retired (see TRIAL_DAYS)."""
+    if last_match or company.type in MANY_EMPLOYERS or company.options.get("many_employers") \
+            or str(company.options.get("keep", "")).lower() == "true":
+        return "active"
+    since = _date(watched_since or "")
+    if since is None:
+        return "trial"          # not checked yet (or never successfully)
+    days = ((now or datetime.now(timezone.utc)) - since).days
+    return "trial" if days < TRIAL_DAYS else "quiet" if days < RETIRE_DAYS else "retired"
+
+
+def check_every_minutes(company: Company, cfg: Config, quiet: bool = False) -> float:
+    """How often this company is checked: per company, else per platform, else every round;
+    at least once a day for a quiet company."""
+    value = company.options.get("check_every_minutes") or cfg.check_every.get(company.type) or 0
+    every = max(float(value), cfg.interval_minutes)
+    return max(every, QUIET_EVERY_MINUTES) if quiet else every
+
+
+def is_due(company: Company, cfg: Config, last_checked: float | None, now: float,
+           quiet: bool = False) -> bool:
+    """Heavy, search-based platforms (Workday, Eightfold, Phenom...) are checked every 30-60 minutes
+    instead of every round. Student jobs stay open for weeks, so this costs nothing in practice,
+    and it keeps every round short and light on those sites."""
+    every = check_every_minutes(company, cfg, quiet)
+    if every <= cfg.interval_minutes or last_checked is None:
+        return True
+    # Half a round of slack, so a run that starts a little early still counts.
+    return now - last_checked >= (every - cfg.interval_minutes / 2) * 60
+
+
+# Generic titles ("Werkstudent (m/w/d)") name no field; their pages are read for the description,
+# at most this many per run so a big new batch cannot cost hundreds of requests.
+DESCRIPTION_PAGES_PER_RUN = 30
+
+
+def _with_description(job: Job) -> Job:
+    """The job with its page's description as its category (so the field check can read it)."""
+    try:
+        text = page_description(job.url)
+    except Exception:  # noqa: BLE001 - a page that cannot be read leaves the job as it was
+        return job
+    return replace(job, category=text) if text else job
+
+
+# Sources whose list gives only a rough title and place (Workday's sitemap: words from the link).
+# A new job that passes the filters gets its own page opened once for the exact title, place and
+# date; the filters then run again on those.
+PAGE_DETAIL_TYPES = {"workday"}
+PAGEWATCH_MAX_NEW = 10   # more new text blocks on one watched page at once means the page was redesigned
+
+
+def _with_page_details(job: Job) -> Job:
+    try:
+        found = page_posting(job.url)
+    except Exception:  # noqa: BLE001 - keep the job as the list gave it when its page cannot be read
+        return job
+    return replace(job, title=found.get("title") or job.title, location=found.get("location") or job.location,
+                   posted=found.get("posted") or job.posted)
+
+
+def _with_page_location(job: Job) -> Job:
+    """A new job with no location (some career sites list none) gets the one stated on its own page,
+    so a job in the US is not sent as if it might be in Europe. One request, only for new matching jobs;
+    if the page states no location, the job is kept."""
+    if job.location or not job.url:
+        return job
+    try:
+        location = page_location(job.url)
+    except Exception:  # noqa: BLE001 - keep the job when its page cannot be read
+        return job
+    return replace(job, location=location) if location else job
+
+
+# These sources show only the newest jobs (20 per word in a SuccessFactors feed, 300 on SmartRecruiters).
+# When a job closes, an older one moves up into view: never seen by us, but not new.
+CAPPED_TYPES = {"rss", "smartrecruiters", "eightfold", "onlyfy", "beesite", "embedded", "jibe", "oracle", "bsh",
+                "workday"}
+OLD_JOB_DAYS = 21
+
+
+def _date(text: str) -> datetime | None:
+    """A source's posting date (ISO 8601 or RSS style) or a first-seen time; None if unreadable."""
+    if not text:
+        return None
+    try:
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+# Theses are exempt from the off-hours rule (owner's choice): companies post them more loosely.
+_THESIS = re.compile(r"thesis|theses|abschlussarbeit|masterarbeit|bachelorarbeit|diplomarbeit|master arbeit|"
+                     r"bachelor arbeit|masterand|bachelorand|diplomand|\btesi\b|\btfm\b|\btfg\b|afstudeer|exjobb|"
+                     r"examensarbete|praca magisterska|praca dyplomowa|diplomova prace|bakalarska prace|fin d etudes")
+
+
+def _german_time(when: datetime) -> datetime:
+    """The time in Germany: CET, or CEST from the last Sunday of March to the last Sunday of October
+    (01:00 UTC both times)."""
+    utc = when.astimezone(timezone.utc)
+    def last_sunday(month: int) -> datetime:
+        d = datetime(utc.year, month, 31, 1, tzinfo=timezone.utc)
+        return d - timedelta(days=(d.weekday() + 1) % 7)
+    summer = last_sunday(3) <= utc < last_sunday(10)
+    return utc.astimezone(timezone(timedelta(hours=2 if summer else 1)))
+
+
+def off_hours(job: Job) -> str:
+    """"Sat 23:10" when the employer's own system dates this job at night (22:00-06:00) or on a weekend
+    in German time, else "". Only an exact time counts: a date alone ("2026-12-15", or midnight UTC,
+    as Phenom and Eightfold send) says nothing about the hour. Theses are never held back."""
+    text = (job.posted or "").strip()
+    if not re.search(r"\d{1,2}:\d{2}", text) or _THESIS.search(fold(job.title)):
+        return ""
+    when = _date(text)
+    if when is None or (when.hour, when.minute, when.second) == (0, 0, 0):
+        return ""
+    local = _german_time(when)
+    if local.weekday() >= 5 or local.hour >= 22 or local.hour < 6:
+        return local.strftime("%a %H:%M")
+    return ""
+
+
+def is_old_posting(company: Company, job: Job, now: datetime | None = None) -> bool:
+    """True if a capped source itself dates this job weeks back. Unknown dates count as new."""
+    if company.type not in CAPPED_TYPES:
+        return False
+    posted = _date(job.posted)
+    return posted is not None and (now or datetime.now(timezone.utc)) - posted > timedelta(days=OLD_JOB_DAYS)
+
+
+# A job taken down and put up again under a new id is a repost. If the first copy went up this
+# long ago, the job is likely a ghost job (always open, rarely filled), so it is not alerted.
+REPOST_MAX_DAYS = 30
+# A copy whose first version went up this recently is the same opening posted twice (another
+# language, a second location entry): the first was alerted already, so the copy is not.
+DUPLICATE_DAYS = 7
+# Boards listing many employers: the same title there is usually another employer's job.
+MANY_EMPLOYERS = {"arbeitsagentur", "arbeitnow", "eures"}
+
+
+def repost_age_days(store: Store, company: Company, job: Job, skip_ids: set[str],
+                    now: datetime | None = None) -> int | None:
+    """Days since the first copy of this job went up, if it is a repost; None if it is not."""
+    if company.type in MANY_EMPLOYERS or company.options.get("many_employers"):
+        return None
+    dates = [d for posted, seen in store.earlier_copies(company.name, job, skip_ids)
+             for d in (_date(posted), _date(seen)) if d is not None]
+    if not dates:
+        return None
+    return ((now or datetime.now(timezone.utc)) - min(dates)).days
+
+
+# Each site (lane) gets at most this much request time per round, so a round always ends well inside
+# the 15 minutes between runs, however many companies share a site (Greenhouse: 671 on 2026-12-16,
+# 22 minutes at one request every 2 s). Companies over the budget go first in the next round.
+LANE_BUDGET_SECONDS = 9 * 60
+
+_API_HOSTS = {"greenhouse": "boards-api.greenhouse.io", "lever": "api.lever.co", "ashby": "api.ashbyhq.com",
+              "smartrecruiters": "api.smartrecruiters.com", "join": "join.com", "personio": "x.jobs.personio.de",
+              "recruitee": "x.recruitee.com", "workable": "apply.workable.com",
+              "arbeitsagentur": "rest.arbeitsagentur.de", "arbeitnow": "www.arbeitnow.com",
+              "eures": "europa.eu"}
+
+
+def company_lane(company: Company) -> tuple[str, float]:
+    """The lane (site queue) a company's requests go to, and its gap between requests."""
+    host = _API_HOSTS.get(company.type) or urlsplit(str(company.options.get("url") or "")).netloc or company.type
+    return http.lane_of(host)
+
+
+def check_cost(company: Company) -> int:
+    """About how many requests one check of this company sends."""
+    from .sources import _search_terms
+    t, o = company.type, company.options
+    if t == "smartrecruiters":
+        return 2
+    if t == "join":
+        return 3
+    terms = max(1, len([x for x in _search_terms(company) if x]))
+    if t == "eightfold":
+        return terms * 2
+    if t == "workday":
+        return 1   # its sitemap; a new matching job's page is opened separately
+    if t == "phenom":
+        return terms
+    if t == "arbeitsagentur":
+        return terms * 2
+    feeds = 1 + len([u for u in (o.get("more_urls") or []) if u])
+    searched = "{search}" in str(o.get("url") or "") + str(o.get("payload") or "")
+    if t == "jibe":
+        from .sources import JIBE_PAGES
+        return int(o.get("max_pages") or JIBE_PAGES)
+    pages = int(o.get("max_pages") or 10) if t == "embedded" and o.get("page_param") else 1
+    return feeds * (terms if searched else 1) * pages
+
+
+# A hard stop for the whole round, whatever slows it (slow or timing-out sites, location and
+# description pages): past this share of the interval, companies not yet started wait for the next
+# round, where they go first. On 2026-12-16 one round's check took 20 minutes despite the budgets.
+ROUND_LIMIT_SHARE = 0.7
+ROUND_GRACE_SECONDS = 90
+
+
+class _TooLate(Exception):
+    """The round's time is up; this company is checked next round."""
+
+
+def within_budget(companies: list[Company], groups: dict[str, str], last: dict[str, float],
+                  budget: float = LANE_BUDGET_SECONDS) -> tuple[list[Company], list[Company]]:
+    """Split due companies into (check now, next round): per lane, active companies first, then the
+    longest waiting, until the lane's request time reaches `budget`. Each lane checks at least one."""
+    lanes: dict[str, list[Company]] = {}
+    gaps: dict[str, float] = {}
+    for c in companies:
+        lane, gap = company_lane(c)
+        lanes.setdefault(lane, []).append(c)
+        gaps[lane] = gap
+    now, later = [], []
+    for lane, members in lanes.items():
+        members.sort(key=lambda c: (groups.get(c.name) != "active", last.get(c.name, 0.0)))
+        used = 0.0
+        for c in members:
+            cost = check_cost(c) * gaps[lane]
+            if used and used + cost > budget:
+                later.append(c)
+            else:
+                now.append(c)
+                used += cost
+    return now, later
+
+
+def company_groups(companies: list[Company], store: Store) -> dict[str, str]:
+    """Group of each company. The first time (an empty `useful` table), the saved jobs are read
+    once to find which companies already listed a matching job."""
+    last_match = store.last_matches()
+    if not last_match:
+        by_name = {c.name: c for c in companies}
+        for name, saved in store.saved_jobs().items():
+            c = by_name.get(name)
+            seen = [s for s, j in saved if c and c.filters.matches(j)]
+            if seen:
+                store.mark_useful(name, max(seen))
+        last_match = store.last_matches()
+    since = store.watched_since()
+    now = datetime.now(timezone.utc)
+    return {c.name: group(c, since.get(c.name), last_match.get(c.name), now) for c in companies}
+
+
+def check_once(cfg: Config, store: Store, notifiers: list[Notifier],
+               backoff: Backoff | None = None, force_all: bool = False) -> CheckResult:
+    result = CheckResult()
+    http.set_min_gap(cfg.request_gap_seconds)
+    companies = [c for c in cfg.companies if c.enabled]
+    if not companies:
+        log.warning("No companies to watch. Add one with `jobwatcher add <careers page URL>`.")
+        return result
+    groups = company_groups(companies, store)
+    result.groups = dict(Counter(groups.values()))
+    result.retired = sorted(n for n, g in groups.items() if g == "retired")
+    companies = [c for c in companies if groups[c.name] != "retired"]
+    if backoff:
+        result.skipped = [c.name for c in companies if not backoff.due(c.name)]
+        companies = [c for c in companies if c.name not in result.skipped]
+    if not force_all:
+        last = store.last_checked()
+        now = time.time()
+        due = [c for c in companies if is_due(c, cfg, last.get(c.name), now, groups[c.name] == "quiet")]
+        result.not_due = [c.name for c in companies if c not in due]
+        companies, later = within_budget(due, groups, last)
+        result.deferred = [c.name for c in later]
+    if not companies:
+        return result
+
+    last_seen = store.last_checked()
+    # Shuffle so no site is always first in line; fetch in parallel, save and alert one at a time.
+    random.shuffle(companies)
+    deadline = None if force_all else time.monotonic() + cfg.interval_minutes * 60 * ROUND_LIMIT_SHARE
+    # Checks already running when the time is up may send requests for this much longer; then they stop.
+    http.set_round_deadline(None if deadline is None else deadline + ROUND_GRACE_SECONDS)
+    http.exempt_this_thread()   # this thread only reads job pages for location and description
+    try:
+        return _run_round(cfg, store, notifiers, backoff, companies, groups, last_seen, deadline, result, force_all)
+    finally:
+        http.set_round_deadline(None)
+        http.exempt_this_thread(False)
+
+
+def _run_round(cfg: Config, store: Store, notifiers: list[Notifier], backoff: Backoff | None,
+               companies: list[Company], groups: dict[str, str], last_seen: dict[str, float],
+               deadline: float | None, result: CheckResult, force_all: bool) -> CheckResult:
+    mlog = market.MarketLog(cfg.market_log, cfg.watcher)
+    try:
+        return _run_companies(cfg, store, notifiers, backoff, companies, groups, last_seen, deadline, result,
+                              mlog)
+    finally:
+        try:
+            written = mlog.flush()
+            if written:
+                log.info("Market log: %d job(s) added", written)
+            if cfg.market_log and cfg.market_log.exists():
+                market.prune(cfg.market_log)
+        except Exception:  # noqa: BLE001 - the log must never break a round
+            log.exception("Market log could not be written")
+
+
+_JUNIOR = re.compile(r"(?<!\w)(" + KINDS[0][2] + r")(?!\w)")   # "Full-time junior" in alert_text
+
+
+def _kind(title: str) -> str:
+    return " / ".join(label for _, label in _find(KINDS, fold(title))[:2])
+
+
+def _run_companies(cfg: Config, store: Store, notifiers: list[Notifier], backoff: Backoff | None,
+                   companies: list[Company], groups: dict[str, str], last_seen: dict[str, float],
+                   deadline: float | None, result: CheckResult, mlog: market.MarketLog) -> CheckResult:
+    pages_left = [DESCRIPTION_PAGES_PER_RUN]
+    market_pages = [market.PAGES_PER_RUN]
+
+    def note(company: Company, job: Job, status: str, describe: bool = False) -> None:
+        """Add the job to the market log; alerted jobs with no description get their page read once."""
+        if not mlog.folder:
+            return
+        if (describe and not job.category and job.url and market_pages[0] > 0 and company.type != "pagewatch"
+                and "myworkdayjobs.com" not in job.url):
+            market_pages[0] -= 1
+            job = _with_description(job)
+        mlog.add(company.name, company.type, job, status, _kind(job.title))
+
+    def fetch_in_time(c: Company) -> list[Job]:
+        if deadline is not None and time.monotonic() > deadline:
+            raise _TooLate()
+        return fetch_jobs(c)
+
+    with ThreadPoolExecutor(max_workers=min(cfg.max_parallel, len(companies))) as pool:
+        futures = {pool.submit(fetch_in_time, c): c for c in companies}
+        for fut in as_completed(futures):
+            company = futures[fut]
+            try:
+                jobs = fut.result()
+            except (_TooLate, http.RoundOver):
+                result.deferred.append(company.name)   # not marked checked: first in line next round
+                continue
+            except Exception as e:  # noqa: BLE001 - one broken site must not stop the rest
+                # Count the attempt too, so a failing heavy site is still tried only every N minutes.
+                store.mark_checked(company.name, time.time())
+                result.failed[company.name] = str(e)
+                if backoff:
+                    rounds = backoff.failed(company.name, str(e))
+                    later = f" Next try in {rounds + 1} rounds." if rounds else ""
+                    log.error("%s: %s.%s", company.name, e, later)
+                else:
+                    log.error("%s: %s", company.name, e)
+                continue
+            if backoff:
+                backoff.succeeded(company.name)
+            if groups[company.name] != "active" and any(company.filters.matches(j) for j in jobs):
+                store.mark_useful(company.name)
+            every = check_every_minutes(company, cfg, groups[company.name] == "quiet")
+            checked_at = time.time()
+            if every > cfg.interval_minutes and company.name not in last_seen:
+                # First time: spread heavy companies over the rounds instead of all in the same one.
+                checked_at -= random.uniform(0, (every - cfg.interval_minutes) * 60)
+            elif every > cfg.interval_minutes:
+                # Later: up to a round earlier or later, so companies that were all checked in the same
+                # round (e.g. when their interval was raised) drift apart and share the rounds evenly.
+                checked_at += random.uniform(-1, 1) * min(every - cfg.interval_minutes, cfg.interval_minutes) * 60
+            store.mark_checked(company.name, checked_at)
+
+            fingerprint = company.fingerprint()
+            seen_before = store.is_baselined(company.name)
+            first_run = not store.is_baselined(company.name, fingerprint)
+            new = store.record(company.name, jobs)
+
+            if first_run:
+                store.mark_baselined(company.name, fingerprint)
+                result.baselined[company.name] = len(jobs)
+                if not cfg.notify_existing_on_first_run or seen_before:
+                    what = "settings changed" if seen_before else "first check"
+                    log.info("%s: %s, %d jobs saved without alerts. Alerts start from the next new one.",
+                             company.name, what, len(jobs))
+                    continue
+
+            if company.type == "pagewatch":
+                # A redesigned page shows many "new" blocks at once: save them, alert none.
+                per_page: dict[str, int] = {}
+                for j in new:
+                    per_page[j.url] = per_page.get(j.url, 0) + 1
+                for url, count in per_page.items():
+                    if count > PAGEWATCH_MAX_NEW:
+                        log.info("%s: %d new blocks on %s at once (page changed?), saved without alerts",
+                                 company.name, count, url)
+                new = [j for j in new if per_page[j.url] <= PAGEWATCH_MAX_NEW]
+            matching = [j for j in new if company.filters.matches(j) and not is_old_posting(company, j)]
+            for j in new:
+                if (pages_left[0] > 0 and j.url and company.filters.needs_description(j)
+                        and not is_old_posting(company, j)):
+                    pages_left[0] -= 1
+                    described = _with_description(j)
+                    if company.filters.matches(described):
+                        log.info("Field found in the description: %s | %s", company.name, j.title)
+                        matching.append(described)
+            if company.type in PAGE_DETAIL_TYPES:
+                # The title from the link has lost letters such as ü, so every new student job is
+                # judged on its own page's title, not only those that passed the filters already.
+                candidates = [j for j in new if company.filters.student_candidate(j)]
+                matching = [d for d in (_with_page_details(j) for j in candidates)
+                            if company.filters.matches(d) and not is_old_posting(company, d)]
+            matching = [j for j in (_with_page_location(j) for j in matching)
+                        if company.filters.location_ok(j.location) and company.filters.abroad_ok(j)]
+            new_ids = {j.id for j in new}
+            fresh = []
+            for j in matching:
+                many = company.type in MANY_EMPLOYERS or company.options.get("many_employers")
+                when = off_hours(j) if cfg.skip_off_hours and not many else ""
+                if when:
+                    # Owner's choice: a job dated at night or on a weekend is likely not a real new
+                    # opening. Job boards' and social posts' times aren't the employer's, so they're exempt.
+                    result.off_hours.setdefault(company.name, []).append((j, when))
+                    note(company, j, "held: dated at night or on a weekend")
+                    log.info("OFF HOURS (dated %s, not alerted)  %s | %s", when, company.name, j.title)
+                    continue
+                first = store.seen_elsewhere(company.name, j)
+                if not first and (company.type in MANY_EMPLOYERS or company.options.get("many_employers")):
+                    first = store.listed_by_employer(company.name, j)
+                if first:
+                    result.duplicates.setdefault(company.name, []).append((j, first))
+                    note(company, j, "held: same job on another watched site")
+                    log.info("SAME JOB (already listed by %s, not alerted)  %s | %s", first, company.name, j.title)
+                    continue
+                age = repost_age_days(store, company, j, new_ids)
+                if age is not None and age < DUPLICATE_DAYS:
+                    result.duplicates.setdefault(company.name, []).append((j, f"{company.name} ({age} d earlier)"))
+                    note(company, j, "held: posted twice")
+                    log.info("SAME JOB (same company listed it %d days ago, not alerted)  %s | %s",
+                             age, company.name, j.title)
+                    continue
+                if age is not None and age >= REPOST_MAX_DAYS:
+                    result.reposts.setdefault(company.name, []).append((j, age))
+                    note(company, j, "held: repost")
+                    log.info("REPOST (first up %d days ago, not alerted)  %s | %s", age, company.name, j.title)
+                elif age is not None:
+                    when = "today" if age == 0 else "1 day ago" if age == 1 else f"{age} days ago"
+                    fresh.append(replace(j, note=f"↻ Reposted: first copy went up {when}"))
+                else:
+                    fresh.append(j)
+            matching = fresh
+            if company.options.get("junior_only"):
+                # Job boards list hundreds of full-time IT jobs a day (the Agency: about 470): only
+                # junior, graduate and trainee titles are alerted; the rest go into the market log.
+                for j in [j for j in matching if not _JUNIOR.search(fold(j.title))]:
+                    note(company, j, "not alerted: job board, junior titles only")
+                matching = [j for j in matching if _JUNIOR.search(fold(j.title))]
+            for j in matching:
+                note(company, j, "alerted", describe=True)
+            if mlog.folder and company.filters.level:
+                # Senior and lead roles aren't alerted, but they show what the market asks for.
+                for j in new:
+                    if (not company.filters.matches(j) and company.filters.matches(j, ignore_level=True)
+                            and not is_old_posting(company, j)):
+                        note(company, j, "not alerted: senior or lead role")
+            skipped = len(new) - len(matching)
+            if matching:
+                result.alerted[company.name] = matching
+                for j in matching:
+                    log.info("NEW  %s | %s | %s | %s", company.name, j.title, j.location or "-", j.url)
+                send_all(notifiers, company.name, matching)
+            if skipped:
+                log.debug("%s: %d new job(s) did not match your filters", company.name, skipped)
+            if not new:
+                log.debug("%s: no new jobs (%d listed)", company.name, len(jobs))
+    return result
+
+
+def watch(cfg: Config, store: Store, notifiers: list[Notifier], interval_minutes: float) -> None:
+    seconds = max(60.0, interval_minutes * 60)
+    backoff = Backoff(store)
+    log.info("Watching %d companies every %g minutes. Press Ctrl+C to stop.",
+             sum(c.enabled for c in cfg.companies), seconds / 60)
+    while True:
+        started = time.monotonic()
+        try:
+            result = check_once(cfg, store, notifiers, backoff)
+            total_new = sum(len(v) for v in result.alerted.values())
+            log.info("Round done in %.0fs: %d new matching job(s), %d site error(s), %d site(s) resting.",
+                     time.monotonic() - started, total_new, len(result.failed), len(result.skipped))
+        except Exception:  # noqa: BLE001 - keep watching; the next round may well work
+            log.exception("Round failed unexpectedly; trying again next round")
+        took = time.monotonic() - started
+        # A little randomness so requests don't land at exactly the same second each time.
+        delay = seconds * random.uniform(0.9, 1.1) - took
+        time.sleep(max(30.0, delay))
