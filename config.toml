@@ -2734,7 +2734,6 @@ url = "https://basf.jobs/services/rss/job/?keywords=({search})"
 name = "DLR"
 type = "rss"
 url = "https://jobs.dlr.de/services/rss/job/?keywords=({search})"
-search = ["Student", "Werkstudent", "Praktikum", "Masterarbeit", "Thesis"]
 
 [[company]]
 name = "Knorr-Bremse"
@@ -2922,6 +2921,7 @@ name = "Henkel"
 type = "embedded"
 url = "https://www.henkel.de/ajax/collection/de/2165240-2165240/queryresults/asJson?startIndex={search}&loadCount=20"
 json_key = "results"
+search = ["0", "20", "40", "60", "80"]   # page offsets, not words
 
 [[company]]
 name = "Stadtwerke Düsseldorf AG"
@@ -2948,13 +2948,6 @@ url = "https://jobs.vdm-metals.com/services/rss/job/?keywords=({search})"
 name = "MAN Truck & Bus"
 type = "rss"
 url = "https://jobs.man.eu/services/rss/job/?keywords=({search})"
-
-[[company]]
-name = "Fresenius"
-type = "embedded"
-url = "https://karriere.fresenius.de/job-suche?encodedParameters={search}"
-json_key = "jobAds"
-careers_url = "https://karriere.fresenius.de/job-suche"
 
 [[company]]
 name = "Beiersdorf"

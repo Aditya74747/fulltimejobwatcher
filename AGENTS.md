@@ -22,7 +22,8 @@ Read this before changing anything, and keep it current.
 - **Companies:** generated on 2026-12-23 from the student config (4,439) and its saved jobs.
   - **Kept:** companies with at least one saved job in DE/AT/CH/FR, or only jobs without a place, which makes 2,913.
   - **Dropped:** 1,509 companies without such jobs, plus the student-only sources: chair thesis pages, Stellenticket, the GitHub internship list, the fediscience thesis hashtags, Duisburg-Essen's SHK feed, the student folders of CHECK24 and Siemens Energy, Salesforce Futureforce internships, Lazard Student Careers and Brose's student page. The 7 Beesite boards (Mercedes-Benz, Porsche, Commerzbank, Lufthansa, Daimler Truck, KfW, Union Investment) were also dropped, because their `codes` were student career levels. Adding them back needs each site's codes for professional levels.
-  - **Search words:** companies whose own `search` list had student words now use the global IT words.
+  - **Search words:** companies whose own `search` list had student words now use the global IT words. Some `search` lists aren't words: Henkel's are page offsets (kept). Fresenius's held hex-encoded search settings with two category ids (`term_ids`, probably its student categories), so Fresenius was dropped until its ids for professional jobs are known.
+  - **EURES:** since 2026-12-23 every request is sent to `sorry.ec.europa.eu` (HTTP 307), the Commission's "service unavailable" page. Both watchers rest it and try again later. Don't work around it.
   - **Job boards:**
     - **Agency:** IT job titles, `params = { angebotsart = 1 }` (jobs only), every 40 minutes. `sources.arbeitsagentur` passes `params` on to the search.
     - **EURES:** `countries = ["at", "fr", "ch"]`, IT words.
